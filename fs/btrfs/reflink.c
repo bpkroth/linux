@@ -13,6 +13,7 @@
 #include "delalloc-space.h"
 #include "disk-io.h"
 #include "extent_io.h"
+#include "extent_map.h"
 #include "reflink.h"
 #include "transaction.h"
 #include "subpage.h"
@@ -709,11 +710,70 @@ static bool clone_cache_copy;
 module_param(clone_cache_copy, bool, 0444);
 MODULE_PARM_DESC(clone_cache_copy, "Experimentally copy resident clean pages on whole-file clones");
 
+static bool clone_cache_verify;
+module_param(clone_cache_verify, bool, 0444);
+MODULE_PARM_DESC(clone_cache_verify, "Require a matching Btrfs data checksum before caching a copy");
+
 #define BTRFS_CLONE_CACHE_MAX_BYTES	SZ_64M
+
+/* Bound metadata lookahead to one MiB on a 4 KiB page kernel. */
+#define CLONE_CSUM_PAGES	256
+
+struct clone_csums {
+	pgoff_t first;
+	pgoff_t end;
+	DECLARE_BITMAP(present, CLONE_CSUM_PAGES);
+	u8 sums[];
+};
+
+/*
+ * Query the destination's mapping, including any offset into a shared
+ * extent. Never hold a source folio lock while searching metadata trees.
+ * A zero bit forces normal read I/O, including for encoded data and holes.
+ */
+static int load_clone_csums(struct inode *dst, struct clone_csums *cache,
+			    pgoff_t index)
+{
+	struct btrfs_fs_info *fs_info = inode_to_fs_info(dst);
+	const u64 pos = (u64)index << PAGE_SHIFT;
+	const u64 limit = min_t(u64, i_size_read(dst) - pos,
+				(u64)CLONE_CSUM_PAGES << PAGE_SHIFT);
+	struct btrfs_root *root;
+	struct extent_map *em;
+	u64 disk;
+	u64 len;
+	int ret = 0;
+
+	em = btrfs_get_extent(BTRFS_I(dst), NULL, pos, limit);
+	if (IS_ERR(em))
+		return PTR_ERR(em);
+
+	len = round_down(min(limit, btrfs_extent_map_end(em) - pos), PAGE_SIZE);
+	cache->first = index;
+	cache->end = index + (len >> PAGE_SHIFT);
+	bitmap_zero(cache->present, CLONE_CSUM_PAGES);
+
+	if (!len || em->disk_bytenr >= EXTENT_MAP_LAST_BYTE ||
+	    btrfs_extent_map_is_compressed(em) ||
+	    (em->flags & (EXTENT_FLAG_PREALLOC | EXTENT_FLAG_PINNED)))
+		goto out;
+
+	disk = btrfs_extent_map_block_start(em) + (pos - em->start);
+	root = btrfs_csum_root(fs_info, disk);
+	if (!root) {
+		ret = -EIO;
+		goto out;
+	}
+	ret = btrfs_lookup_csums_bitmap(root, NULL, disk, disk + len - 1,
+					cache->sums, cache->present);
+out:
+	btrfs_free_extent_map(em);
+	return ret;
+}
 
 /* Skip busy folios. Stop speculating as soon as an allocation fails. */
 static bool clone_cached_folio(struct folio *from, struct address_space *src,
-			       struct address_space *dst)
+			       struct address_space *dst, const u8 *expected)
 {
 	const gfp_t gfp = mapping_gfp_constraint(dst, GFP_HIGHUSER_MOVABLE &
 						      ~__GFP_RECLAIM) | __GFP_NOWARN;
@@ -737,6 +797,19 @@ static bool clone_cached_folio(struct folio *from, struct address_space *src,
 	}
 	if (copy_mc_highpage(&to->page, &from->page))
 		goto put;
+
+	/* Validate the private copy before it becomes visible in the mapping. */
+	if (expected) {
+		struct btrfs_fs_info *fs_info = inode_to_fs_info(dst->host);
+		u8 actual[BTRFS_CSUM_SIZE];
+
+		if (btrfs_check_block_csum(fs_info, page_to_phys(&to->page),
+					   actual, expected)) {
+			btrfs_warn_rl(fs_info, "clone cache checksum mismatch at page %lu",
+				      from->index);
+			goto put;
+		}
+	}
 
 	/* A racing read may already have installed a folio. Never replace it. */
 	ret = filemap_add_folio(dst, to, from->index, gfp);
@@ -764,18 +837,30 @@ static void clone_cached_pages(struct inode *src, struct inode *dst, u64 len)
 {
 	struct address_space *mapping = dst->i_mapping;
 	const pgoff_t last = (len >> PAGE_SHIFT) - 1;
+	struct btrfs_fs_info *fs_info = inode_to_fs_info(dst);
+	struct clone_csums *cache = NULL;
 	struct folio_batch batch;
 	pgoff_t index = 0;
 	bool more = true;
 
 	if (len < PAGE_SIZE || len > BTRFS_CLONE_CACHE_MAX_BYTES ||
 	    len != i_size_read(src) || len != i_size_read(dst) ||
-	    inode_to_fs_info(dst)->sectorsize != PAGE_SIZE ||
+	    fs_info->sectorsize != PAGE_SIZE ||
 	    IS_ENCRYPTED(src) || IS_VERITY(src) || IS_VERITY(dst) ||
 	    mapping_mapped(src->i_mapping) || mapping_mapped(mapping) ||
 	    filemap_check_wb_err(src->i_mapping, 0) ||
 	    !filemap_invalidate_trylock_shared(mapping))
 		return;
+
+	if (clone_cache_verify) {
+		if ((BTRFS_I(dst)->flags & BTRFS_INODE_NODATASUM) ||
+		    !src->i_mapping->nrpages)
+			goto unlock;
+		cache = kzalloc(struct_size(cache, sums, CLONE_CSUM_PAGES * fs_info->csum_size),
+				GFP_NOWAIT | __GFP_NOWARN);
+		if (!cache)
+			goto unlock;
+	}
 
 	folio_batch_init(&batch);
 	while (more && index <= last &&
@@ -783,13 +868,34 @@ static void clone_cached_pages(struct inode *src, struct inode *dst, u64 len)
 		struct folio *folio;
 
 		while ((folio = folio_batch_next(&batch))) {
-			more = clone_cached_folio(folio, src->i_mapping, mapping);
+			const u8 *expected = NULL;
+
+			if (cache) {
+				const pgoff_t page = folio->index;
+				unsigned int slot;
+
+				if (page > last || folio_test_large(folio))
+					continue;
+				if (page < cache->first || page >= cache->end) {
+					if (load_clone_csums(dst, cache, page)) {
+						more = false;
+						break;
+					}
+				}
+				slot = page - cache->first;
+				if (!test_bit(slot, cache->present))
+					continue;
+				expected = cache->sums + slot * fs_info->csum_size;
+			}
+			more = clone_cached_folio(folio, src->i_mapping, mapping, expected);
 			if (!more)
 				break;
 		}
 		folio_batch_release(&batch);
 		cond_resched();
 	}
+	kfree(cache);
+unlock:
 	filemap_invalidate_unlock_shared(mapping);
 }
 
