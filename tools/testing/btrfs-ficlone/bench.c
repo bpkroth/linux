@@ -174,6 +174,46 @@ static void check_edges(void)
 	cleanup(src, dst);
 }
 
+/* A bad private copy must leave just its own page for the normal read path. */
+static void check_mismatch(void)
+{
+	const size_t n = 3 * PAGE_BYTES;
+	int src = create_file("src"), dst = create_file("dst");
+	unsigned long long before, delta;
+	unsigned char vec[3];
+	void *map;
+
+	CHECK(!strcmp(variant, "checked"));
+	CHECK(write(src, data, n) == (ssize_t)n);
+	CHECK(ioctl(dst, FICLONE, src) == 0);
+	check_clean(dst);
+	map = mmap(NULL, n, PROT_READ, MAP_PRIVATE, dst, 0);
+	CHECK(map != MAP_FAILED && mincore(map, n, vec) == 0);
+	CHECK(munmap(map, n) == 0);
+	CHECK((vec[0] & 1) && !(vec[1] & 1) && (vec[2] & 1));
+	before = read_bytes();
+	CHECK(pread(dst, buf, n, 0) == (ssize_t)n && !memcmp(buf, data, n));
+	delta = read_bytes() - before;
+	CHECK(delta == PAGE_BYTES);
+	printf("MISMATCH cached=101 read_bytes=%llu bytes_match=yes\n", delta);
+	cleanup(src, dst);
+}
+
+/* A file without data checksums must get no speculative pages in checked mode. */
+static void check_nodatasum(void)
+{
+	int src = create_file("src"), dst = create_file("dst");
+	int flags = FS_NOCOW_FL;
+
+	CHECK(ioctl(src, FS_IOC_SETFLAGS, &flags) == 0);
+	CHECK(ioctl(dst, FS_IOC_SETFLAGS, &flags) == 0);
+	CHECK(write(src, data, MIB) == MIB);
+	CHECK(ioctl(dst, FICLONE, src) == 0);
+	CHECK(resident(dst, MIB) == 0);
+	CHECK(pread(dst, buf, MIB, 0) == MIB && !memcmp(buf, data, MIB));
+	cleanup(src, dst);
+}
+
 /* Each row measures FICLONE, read plus SHA-256, then a read without networking. */
 static void trial(const char *state, size_t n, int rep)
 {
@@ -234,11 +274,19 @@ static const char *implementation(void)
 	CHECK(f);
 	flag = fgetc(f);
 	CHECK(fclose(f) == 0 && (flag == 'Y' || flag == 'N'));
-	return flag == 'Y' ? "on" : "off";
+	if (flag == 'N')
+		return "off";
+	f = fopen("/sys/module/btrfs/parameters/clone_cache_verify", "r");
+	if (!f && errno == ENOENT)
+		return "on";
+	CHECK(f);
+	flag = fgetc(f);
+	CHECK(fclose(f) == 0 && (flag == 'Y' || flag == 'N'));
+	return flag == 'Y' ? "checked" : "on";
 }
 
 /* Run only as PID 1 on a newly formatted, disposable guest disk. */
-int main(void)
+int main(int argc, char **argv)
 {
 	static const size_t sizes[] = { 65536, MIB, 16 * MIB, CAPACITY };
 	uint32_t x = 1;
@@ -258,6 +306,15 @@ int main(void)
 		data[i] = x >> 24;
 	}
 	memset(buf, 1, sizeof(buf));
+	if (argc == 2 && !strcmp(argv[1], "mismatch")) {
+		check_mismatch();
+		CHECK(chdir("/") == 0 && umount("/mnt") == 0);
+		puts("PASS mismatch");
+		reboot(RB_POWER_OFF);
+		return 1;
+	}
+	if (!strcmp(variant, "checked"))
+		check_nodatasum();
 	check_cow();
 	check_edges();
 	trial("warmup", MIB, 0);

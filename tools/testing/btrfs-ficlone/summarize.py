@@ -67,6 +67,42 @@ def summary(group: list[dict]) -> list[float]:
     ]
 
 
+def write_retention(rows: list[dict]) -> None:
+    """Compare equal case mixes, including all four sizes once per repetition."""
+    modes = ("stock", "on", "checked")
+    samples = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
+    for row in rows:
+        if row["state"] not in {"fresh", "synced"} or row["variant"] not in modes:
+            continue
+        for stages in (2, 3):
+            ns = sum(row[f"{stage}_ns"] for stage in STAGES[:stages])
+            for size in (str(row["n"]), "mix"):
+                case = row["state"], size, "+".join(STAGES[:stages])
+                samples[case][row["variant"]][row["boot"], row["rep"]] += ns
+    with open("retention.csv", "w", newline="") as output:
+        table = csv.writer(output)
+        table.writerow(
+            [
+                "state",
+                "bytes",
+                "stages",
+                "stock_ms",
+                "on_ms",
+                "checked_ms",
+                "checked_saving_pct",
+                "retained_pct",
+            ]
+        )
+        for case, by_mode in sorted(samples.items()):
+            if not all(mode in by_mode for mode in modes):
+                continue
+            times = [median(by_mode[mode].values()) / 1e6 for mode in modes]
+            stock, copy, checked = times
+            saved = stock - checked
+            retained = round(100 * saved / (stock - copy), 2) if stock > copy else ""
+            table.writerow([*case, *times, round(100 * saved / stock, 2), retained])
+
+
 def main() -> None:
     """Write raw and grouped data, highlighting any departure from ideal read savings."""
     paths = sorted(
@@ -80,7 +116,7 @@ def main() -> None:
         state, n, variant = row["state"], row["n"], row["variant"]
         groups[state, n, variant].append(row)
         hot = {"fresh": n, "synced": n, "half": n // 2, "cold": 0}[state]
-        seed = hot if variant == "on" else 0
+        seed = hot if variant in {"on", "checked"} else 0
         observations = tuple(row[k] for k in COLUMNS[5:10])
         if observations != (hot, seed, 0, n - seed, 0):
             print("Observed a different cache or I/O result", row)
@@ -109,6 +145,7 @@ def main() -> None:
         )
         for key, group in sorted(groups.items()):
             table.writerow([*key, len(group), *summary(group)])
+    write_retention(rows)
     print(f"Collected {len(rows)} measured trials from {len(paths)} boots")
 
 

@@ -1,16 +1,21 @@
 # Btrfs clone cache experiment
 
 This is a throwaway VM experiment against upstream Linux v7.0 (`028ef9c96e96197026887c0f092424679298aae8`).
-Keep both kernels inside disposable VMs.
+Keep all kernels inside disposable VMs.
 The experiment changes neither the reflink ioctl interface nor the disk format.
 
 ## What changes
 
 With `btrfs.clone_cache_copy=1`, after normal writeback, cloning and destination invalidation, Btrfs walks resident source folios while holding both inode and mmap lock pairs.
 It tries to copy clean, up-to-date, unmapped, unpinned order-0 folios into independent clean cache entries.
-It skips busy pages, does no speculative disk reads, and stops on allocation failure.
+It skips busy pages, avoids speculative data reads, and stops on allocation failure.
 Normal buffered reads fill gaps.
-The switch is read-only after boot and defaults to off.
+Adding `btrfs.clone_cache_verify=1` checks each private copy before cache insertion using the destination extent's stored sector checksum.
+The lookup takes up to 256 sectors from a single extent at a time and can incur metadata I/O.
+Compressed and inline data, holes, unwritten ranges and missing checksums take the ordinary read path.
+A mismatch discards the private page and emits a rate-limited warning.
+Both switches are read-only after boot and default to off.
+The benchmark formats the guest filesystem with CRC32C and uses the same patched kernel for `on` (copy only) and `checked` (copy plus validation).
 
 The experiment handles distinct inodes, an initially empty destination, zero offsets, a whole-file clone up to 64 MiB, and a filesystem sector size equal to the page size.
 A whole-file range clone can reach the same code.
@@ -56,21 +61,43 @@ make -C linux ARCH=x86_64 O="$PWD/out" -j12 bzImage
 cp out/arch/x86/boot/bzImage patched
 ```
 
+For the separate negative control, force-include the test header only when compiling `reflink.o`.
+This changes one byte in the private copy of page 1 before comparison.
+Keep the resulting kernel separate from the timed images.
+
+```bash
+set -eu
+make -C linux ARCH=x86_64 O="$PWD/out" -j12 CFLAGS_reflink.o="-include $PWD/inject.h" bzImage
+cp out/arch/x86/boot/bzImage fault
+```
+
 In the KVM environment, run from the same directory.
+The mismatch guest requires the middle page of a three-page file to stay uncached, exactly 4096 bytes of read I/O, and an exact match with the original data.
+The remaining guests cover all six permutations of the three timed modes.
 Adjust the CPU list to available cores.
 Use a fresh directory for the logs so an incomplete rerun cannot mix with the earlier data.
 
 ```bash
 set -eu
+taskset -c 3-6 bash run.sh mismatch >mismatch.log 2>&1
+tr -d '\r' <mismatch.log | grep -Fx "PASS mismatch"
 mkdir series
 i=0
-first=(stock on)
-second=(on stock)
-for variant in "${first[@]}" "${second[@]}" off "${second[@]}" "${first[@]}" off; do
-    i=$((i + 1))
-    log="series/$i-$variant.log"
-    taskset -c 3-6 bash run.sh "$variant" >"$log" 2>&1
-    tr -d '\r' <"$log" | grep -Fx "PASS $variant"
+orders=(
+    "stock on checked"
+    "on checked stock"
+    "checked stock on"
+    "checked on stock"
+    "stock checked on"
+    "on stock checked"
+)
+for order in "${orders[@]}"; do
+    for variant in $order; do
+        i=$((i + 1))
+        log="series/$i-$variant.log"
+        taskset -c 3-6 bash run.sh "$variant" >"$log" 2>&1
+        tr -d '\r' <"$log" | grep -Fx "PASS $variant"
+    done
 done
 ```
 
@@ -102,16 +129,22 @@ They do not establish physical media reads on the host.
 The `*_ns` fields exclude cache and block-counter probes.
 The combined medians in `medians.csv` sum phases per trial first.
 The quartiles cover clone plus first read plus hash.
+For each fresh or synced repetition, `retention.csv` also reports a mix with one file of each size.
+The mix sums durations within each boot and repetition before taking the median across repetitions.
+For each phase combination, the fraction retained is (stock time minus checked time) divided by (stock time minus copy-only time).
+A small denominator can amplify noise, and ratios are left unclipped.
+The report omits percentages when copying saved no time.
 Wall times include scheduling and host load, and SHA-256 time varied between runs.
 The counters and residency are the clearest evidence of the mechanism.
 
 Each boot also checks shared extent identity via FIEMAP, independent writes, cold readback after eviction, a partial final page, holes, destination overwrite and a mapped source.
+Checked boots also exercise a pair of files created without data checksums.
 The guest checks for dirty or writeback pages on the cloned destination with `cachestat` before the first timed read.
 
 ## Limitations
 
-A digest of a warmed clone verifies the cached bytes.
-It no longer forces an independent storage read through the Btrfs data checksum path.
+Checked mode compares RAM with the stored checksum and retains the application-level SHA-256 check.
+Neither warmed mode forces a storage read to detect a failing device or corrupted on-disk data.
 This matters for applications that rely on the first read to expose storage errors.
 The patch still holds inode locks while copying and duplicates resident memory.
 The timing results apply to this synthetic, single-process Linux guest with Btrfs assertions enabled.
