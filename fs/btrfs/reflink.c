@@ -2,13 +2,17 @@
 
 #include <linux/blkdev.h>
 #include <linux/fscrypt.h>
+#include <linux/highmem.h>
 #include <linux/iversion.h>
+#include <linux/moduleparam.h>
+#include <linux/pagevec.h>
 #include "ctree.h"
 #include "fs.h"
 #include "messages.h"
 #include "compression.h"
 #include "delalloc-space.h"
 #include "disk-io.h"
+#include "extent_io.h"
 #include "reflink.h"
 #include "transaction.h"
 #include "subpage.h"
@@ -697,6 +701,98 @@ out:
 	return ret;
 }
 
+/*
+ * Lab only: let an immediate reader avoid fetching data just written by
+ * the source. Keep an independent clean copy, never a second owner.
+ */
+static bool clone_cache_copy;
+module_param(clone_cache_copy, bool, 0444);
+MODULE_PARM_DESC(clone_cache_copy, "Experimentally copy resident clean pages on whole-file clones");
+
+#define BTRFS_CLONE_CACHE_MAX_BYTES	SZ_64M
+
+/* Skip busy folios. Stop speculating as soon as an allocation fails. */
+static bool clone_cached_folio(struct folio *from, struct address_space *src,
+			       struct address_space *dst)
+{
+	const gfp_t gfp = mapping_gfp_constraint(dst, GFP_HIGHUSER_MOVABLE &
+						      ~__GFP_RECLAIM) | __GFP_NOWARN;
+	struct folio *to;
+	bool more = true;
+	int ret;
+
+	if (!folio_trylock(from))
+		return true;
+
+	if (from->mapping != src || folio_test_large(from) ||
+	    !folio_test_uptodate(from) || folio_test_dirty(from) ||
+	    folio_test_writeback(from) || folio_mapped(from) ||
+	    folio_maybe_dma_pinned(from) || folio_test_hwpoison(from))
+		goto out;
+
+	to = filemap_alloc_folio(gfp, 0, NULL);
+	if (!to) {
+		more = false;
+		goto out;
+	}
+	if (copy_mc_highpage(&to->page, &from->page))
+		goto put;
+
+	/* A racing read may already have installed a folio. Never replace it. */
+	ret = filemap_add_folio(dst, to, from->index, gfp);
+	if (ret) {
+		more = ret == -EEXIST;
+		goto put;
+	}
+	if (!set_folio_extent_mapped(to)) {
+		flush_dcache_folio(to);
+		folio_mark_uptodate(to);
+	}
+	folio_unlock(to);
+put:
+	folio_put(to);
+out:
+	folio_unlock(from);
+	return more;
+}
+
+/*
+ * Both inode and mmap lock pairs are still held after ordered writeback
+ * and destination invalidation. Only consider full pages within EOF.
+ */
+static void clone_cached_pages(struct inode *src, struct inode *dst, u64 len)
+{
+	struct address_space *mapping = dst->i_mapping;
+	const pgoff_t last = (len >> PAGE_SHIFT) - 1;
+	struct folio_batch batch;
+	pgoff_t index = 0;
+	bool more = true;
+
+	if (len < PAGE_SIZE || len > BTRFS_CLONE_CACHE_MAX_BYTES ||
+	    len != i_size_read(src) || len != i_size_read(dst) ||
+	    inode_to_fs_info(dst)->sectorsize != PAGE_SIZE ||
+	    IS_ENCRYPTED(src) || IS_VERITY(src) || IS_VERITY(dst) ||
+	    mapping_mapped(src->i_mapping) || mapping_mapped(mapping) ||
+	    filemap_check_wb_err(src->i_mapping, 0) ||
+	    !filemap_invalidate_trylock_shared(mapping))
+		return;
+
+	folio_batch_init(&batch);
+	while (more && index <= last &&
+	       filemap_get_folios(src->i_mapping, &index, last, &batch)) {
+		struct folio *folio;
+
+		while ((folio = folio_batch_next(&batch))) {
+			more = clone_cached_folio(folio, src->i_mapping, mapping);
+			if (!more)
+				break;
+		}
+		folio_batch_release(&batch);
+		cond_resched();
+	}
+	filemap_invalidate_unlock_shared(mapping);
+}
+
 static noinline int btrfs_clone_files(struct file *file, struct file *file_src,
 					u64 off, u64 olen, u64 destoff)
 {
@@ -708,6 +804,8 @@ static noinline int btrfs_clone_files(struct file *file, struct file *file_src,
 	u64 len = olen;
 	u64 bs = fs_info->sectorsize;
 	u64 end;
+	const bool seed = clone_cache_copy && src != inode && !off && !destoff &&
+			  !i_size_read(inode);
 
 	/*
 	 * VFS's generic_remap_file_range_prep() protects us from cloning the
@@ -773,6 +871,9 @@ static noinline int btrfs_clone_files(struct file *file, struct file *file_src,
 	ret = filemap_invalidate_inode(inode, false, destoff, end);
 	if (ret < 0)
 		return ret;
+
+	if (seed)
+		clone_cached_pages(src, inode, olen);
 
 	btrfs_btree_balance_dirty(fs_info);
 
