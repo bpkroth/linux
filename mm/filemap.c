@@ -989,6 +989,65 @@ int filemap_add_folio(struct address_space *mapping, struct folio *folio,
 }
 EXPORT_SYMBOL_GPL(filemap_add_folio);
 
+/**
+ * filemap_try_transfer_folio - Move a clean order-0 cache entry at the same index.
+ * @folio: Locked source folio with one caller reference.
+ * @dst: Other open file on the same filesystem with identical data.
+ *
+ * Experimental. The caller holds both inode locks, excludes modifications,
+ * and guarantees that any private state is valid in either mapping. Both
+ * inodes remain live. Retain the file LRU position and original memory charge.
+ * Return: true on transfer. On failure leave the source entry intact.
+ */
+bool filemap_try_transfer_folio(struct folio *folio, struct address_space *dst)
+{
+	struct address_space *src = folio->mapping;
+	struct address_space *first = min(src, dst);
+	struct address_space *second = max(src, dst);
+	XA_STATE(to, &dst->i_pages, folio->index);
+	const int refs = 2 + folio_test_private(folio);
+	bool moved = false;
+
+	if (!folio_test_locked(folio) || !src || src == dst || src->a_ops != dst->a_ops ||
+	    src->host->i_sb != dst->host->i_sb || mapping_min_folio_order(dst) ||
+	    folio_test_large(folio) || folio_test_swapbacked(folio) ||
+	    folio_mapped(folio) || !folio_test_lru(folio) ||
+	    folio_test_unevictable(folio) || folio_test_mlocked(folio) ||
+	    test_bit(AS_KERNEL_FILE, &src->flags) || test_bit(AS_KERNEL_FILE, &dst->flags))
+		return false;
+
+	mapping_set_update(&to, dst);
+	xa_lock_irq(&first->i_pages);
+	xa_lock_nested(&second->i_pages, SINGLE_DEPTH_NESTING);
+	if (xas_load(&to) || !folio_ref_freeze(folio, refs))
+		goto out;
+
+	/* Exclude speculative readers and recheck dirty after freezing refs. */
+	if (folio_test_dirty(folio) || folio_test_writeback(folio) ||
+	    !folio_test_uptodate(folio))
+		goto unfreeze;
+
+	/* Reserve the empty slot first. No blocking allocation or retry. */
+	xas_reset(&to);
+	xas_store(&to, folio);
+	if (xas_error(&to))
+		goto unfreeze;
+
+	trace_mm_filemap_delete_from_page_cache(folio);
+	page_cache_delete(src, folio, NULL);
+	folio->mapping = dst;
+	dst->nrpages++;
+	trace_mm_filemap_add_to_page_cache(folio);
+	moved = true;
+unfreeze:
+	folio_ref_unfreeze(folio, refs);
+out:
+	xa_unlock(&second->i_pages);
+	xa_unlock_irq(&first->i_pages);
+	return moved;
+}
+EXPORT_SYMBOL_GPL(filemap_try_transfer_folio);
+
 #ifdef CONFIG_NUMA
 struct folio *filemap_alloc_folio_noprof(gfp_t gfp, unsigned int order,
 		struct mempolicy *policy)
