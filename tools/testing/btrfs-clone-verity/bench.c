@@ -15,6 +15,7 @@ static int count, total;
 static int originals[MAX_BLOBS], targets[ROOTS];
 static int top, store;
 static int links, ordinary, rescan, bind_live, bind_snap, light;
+static int snapshot_first, writable, automatic;
 static char store_path[32], live_path[ROOTS][64];
 
 static struct object {
@@ -269,7 +270,10 @@ static void snapshot(struct cost *cost, int j, int gen)
 
 	snprintf(name, sizeof(name), "snap%zu-%d-%d", bytes, j, gen);
 	t = now();
-	make_root(top, name, links ? store : targets[j]);
+	if (writable)
+		make_writable_snapshot(top, name, targets[j]);
+	else
+		make_root(top, name, links ? store : targets[j]);
 	cost->ns += now() - t;
 	cost->io += disk() - before;
 }
@@ -376,6 +380,31 @@ static void cold_seal(void)
 	remount();
 }
 
+/* The last snapshot of the second target contains every distinct object. */
+static void read_history(struct cost *cost)
+{
+	struct cost seed = { 0 }, rest = { 0 };
+	int pages = count * ((bytes + BLOCK - 1) / BLOCK);
+
+	if (!snapshot_first) {
+		read_range(cost, 0, total);
+		return;
+	}
+	read_range(&seed, total - count, total);
+	if (automatic) {
+		int seen = 0;
+
+		for (int i = total - count; i < total; i++)
+			seen += resident(files[i].fd);
+		CHECK(seen == pages);
+	}
+	read_range(&rest, 0, total - count);
+	report("seed", seed);
+	report("rest", rest);
+	cost->ns = seed.ns + rest.ns;
+	cost->io = seed.io + rest.io;
+}
+
 /* Publish warm, read the full history cold, then publish again from cold blobs. */
 static void trial(int kib)
 {
@@ -409,7 +438,7 @@ static void trial(int kib)
 	drop_roots();
 	history(&s.open);
 	residency("reopen");
-	read_range(&s.cold, 0, total);
+	read_history(&s.cold);
 	residency("cold");
 	read_range(&s.warm, 0, total);
 	report("open", s.open);
@@ -453,8 +482,12 @@ int main(int argc, char **argv)
 	ordinary = !strcmp(argv[1], "plain");
 	links = !strcmp(argv[1], "links") || !strcmp(argv[1], "ideal");
 	rescan = !strcmp(argv[1], "rescan");
-	light = !strcmp(argv[1], "light") || !strcmp(argv[1], "idcopy");
-	bind_live = rescan || !strcmp(argv[1], "bound") || !strcmp(argv[1], "light");
+	writable = !strcmp(argv[1], "autorw");
+	automatic = writable || !strcmp(argv[1], "autoro");
+	snapshot_first = automatic || !strcmp(argv[1], "manual") || !strcmp(argv[1], "private");
+	light = snapshot_first || !strcmp(argv[1], "light") || !strcmp(argv[1], "idcopy");
+	bind_live = rescan || !strcmp(argv[1], "bound") || !strcmp(argv[1], "light") ||
+		    !strcmp(argv[1], "manual");
 	bind_snap = bind_live || !strcmp(argv[1], "ideal");
 	CHECK(ordinary || links || light || bind_live || !strcmp(argv[1], "copy"));
 	CHECK(!mount("cgroup2", "/cg", "cgroup2", 0, NULL));

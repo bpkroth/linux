@@ -61,7 +61,7 @@ static int reader(int dir, const char *name)
 }
 
 /* A negative source creates an empty root. Otherwise take a read-only snapshot. */
-static void make_root(int top, const char *name, int src)
+static inline void make_root(int top, const char *name, int src)
 {
 	struct btrfs_ioctl_vol_args_v2 a = { 0 };
 
@@ -76,8 +76,18 @@ static void make_root(int top, const char *name, int src)
 	}
 }
 
+/* Take a snapshot whose directories remain writable. */
+static inline void make_writable_snapshot(int top, const char *name, int src)
+{
+	struct btrfs_ioctl_vol_args_v2 a = { .fd = src };
+
+	CHECK(strlen(name) < sizeof(a.name));
+	strcpy(a.name, name);
+	CHECK(!ioctl(top, BTRFS_IOC_SNAP_CREATE_V2, &a));
+}
+
 /* Enable a real per-inode seal, optionally salted. */
-static void seal(int fd, const char *salt, int alg)
+static inline void seal(int fd, const char *salt, int alg)
 {
 	struct fsverity_enable_arg a = {
 		.version = 1,
@@ -115,7 +125,7 @@ static inline void same_digest(int a, int b)
 }
 
 /* Subvolumes can assign the same inode number independently. */
-static void check_identity(int a, int b, int linked)
+static inline void check_identity(int a, int b, int linked)
 {
 	struct stat x, y;
 

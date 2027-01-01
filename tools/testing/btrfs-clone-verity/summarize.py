@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Reject incomplete VM histories and reduce per-boot totals to medians."""
 
+import argparse
 import csv
 from pathlib import Path
 from statistics import median
 
 MODES = ("bound", "light", "copy", "idcopy", "links", "ideal")
+AUTO_MODES = ("private", "manual", "autoro", "autorw")
 ROUNDS = range(4)
 SIZES = (1, 2, 3, 4, 6, 16, 64, 8192)
 STAGES = ("ingest", "cold_enable", "publish", "first", "snapshots", "open", "cold", "warm", "late", "late_read")
@@ -52,6 +54,8 @@ def parse(path, mode):
         fields[key] = tuple(map(int, rest))
     for size in SIZES:
         phases = STAGES + (("limit", "repeat") if size == 8192 else ())
+        if mode in AUTO_MODES:
+            phases += ("seed", "rest")
         data = {p: fields.pop((size, "ROW", p)) for p in phases}
         probes = {p: fields.pop((size, "PAGES", p)) for p in PROBES}
         (window,) = fields.pop((size, "WINDOW", "total"))
@@ -60,7 +64,17 @@ def parse(path, mode):
         require(window >= data["late"][1], (path, size, "late window"))
         for p in ("reopen", "before_late"):
             require(probes[p][:2] == (0, 0), (path, size, p))
-        if mode in ("bound", "copy", "light", "idcopy"):
+        if mode in AUTO_MODES:
+            count = 8 if size == 8192 else 32
+            pages = count * ((size + 3) // 4)
+            expected = {
+                "private": (0, 7 * pages),
+                "manual": (pages, 0),
+                "autoro": (0, pages),
+                "autorw": (0, pages),
+            }
+            require(probes["cold"][:2] == expected[mode], (path, size, "owner"))
+        if mode in AUTO_MODES or mode in ("bound", "copy", "light", "idcopy"):
             require(probes["published"][:2] == (0, 0), (path, size, "populated"))
         for name, parts in TOTALS.items():
             data[name] = tuple(sum(data[p][i] for p in parts) for i in (0, 1))
@@ -88,14 +102,17 @@ def write(name, rows):
 
 def main():
     """Aggregate after combining stages within each boot."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--auto", action="store_true")
+    modes = AUTO_MODES if parser.parse_args().auto else MODES
     paths = {
-        (mode, r): Path("series") / f"{r}-{mode}.log" for mode in MODES for r in ROUNDS
+        (mode, r): Path("series") / f"{r}-{mode}.log" for mode in modes for r in ROUNDS
     }
     require(
         set(paths.values()) == set(Path("series").glob("*.log")), "incomplete series"
     )
     trials, medians = [], []
-    for mode in MODES:
+    for mode in modes:
         boots = [dict(parse(paths[mode, r], mode)) for r in ROUNDS]
         for size in SIZES:
             for r, boot in enumerate(boots):

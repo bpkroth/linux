@@ -10,23 +10,35 @@ case $mode in
         cross=0
         ;;
     edges) image=edges ;;
+    prepare | clioff | cliauto | clilocal | stress) image=cli ;;
+    private | manual | autoro | autorw) image=bench ;;
     seals | create | verify | refuse | logseal | replay | loglater | recover) image=seals ;;
     plain | links | rescan | copy | bound | ideal | light | idcopy) image=bench ;;
     *) exit 2 ;;
 esac
 case $kernel in
-    experiment | debug | parent) ;;
+    experiment | debug | parent | sealed) ;;
     *) exit 2 ;;
 esac
-params="btrfs.verity_cache=1 btrfs.verity_cross_root=$cross"
+case $mode in
+    clilocal) cross=0 ;;
+esac
+case $mode in
+    autoro | autorw | cliauto | clilocal | stress)
+        params="btrfs.blob_cache=1 btrfs.verity_cache=0" ;;
+    private | clioff | prepare) params="btrfs.verity_cache=0" ;;
+    *) params="btrfs.verity_cache=1" ;;
+esac
+params+=" btrfs.verity_cross_root=$cross"
 level=5
 if [[ $mode == replay || $mode == recover ]]; then
     level=7
-elif [[ $mode != verify && $kernel != parent ]]; then
+elif [[ $mode != verify && $mode != cli* && $kernel != parent ]]; then
     params+=" btrfs.blob_seal=1"
 fi
 case $mode in
     create | refuse | verify) disk=./transition.img ;;
+    prepare | clioff | cliauto | clilocal) disk=./prepared.img ;;
     logseal | replay) disk=./replay.img ;;
     loglater | recover) disk=./later.img ;;
     *)
@@ -35,9 +47,9 @@ case $mode in
         ;;
 esac
 case $mode in
-    refuse | verify | replay | recover) test -f "$disk" ;;
+    refuse | verify | replay | recover | clioff | cliauto | clilocal) test -f "$disk" ;;
     *)
-        if [[ $mode == create || $mode == logseal || $mode == loglater ]]; then
+        if [[ $mode == create || $mode == logseal || $mode == loglater || $mode == prepare ]]; then
             (set -o noclobber && : >"$disk")
         fi
         truncate -s 5G "$disk"
