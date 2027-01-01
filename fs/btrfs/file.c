@@ -21,6 +21,8 @@
 #include <linux/file.h>
 #include <linux/moduleparam.h>
 #include <linux/mount.h>
+#include <linux/random.h>
+#include <linux/uuid.h>
 #include "ctree.h"
 #include "direct-io.h"
 #include "disk-io.h"
@@ -3867,6 +3869,8 @@ static int btrfs_file_open(struct inode *inode, struct file *filp)
 
 	filp->f_mode |= FMODE_NOWAIT | FMODE_CAN_ODIRECT;
 
+	if ((filp->f_mode & FMODE_WRITE) && btrfs_blob_frozen(BTRFS_I(inode)))
+		return -EPERM;
 	ret = fsverity_file_open(inode, filp);
 	if (ret)
 		return ret;
@@ -3883,12 +3887,151 @@ static bool verity_cross_root;
 module_param(verity_cross_root, bool, 0444);
 MODULE_PARM_DESC(verity_cross_root, "Allow verity lab operations across subvolumes");
 
-#ifdef CONFIG_FS_VERITY
+/* Private experimental disk format. Enforcement is independent of this switch. */
+static bool blob_seal;
+module_param(blob_seal, bool, 0444);
+MODULE_PARM_DESC(blob_seal, "Create immutable IDs on disposable test filesystems");
+
+/* Only the kernel may assign an ID, either fresh or from a sealed whole-file clone. */
+static int install_blob_seal(struct file *file, const u8 *inherited)
+{
+	struct inode *inode = file_inode(file);
+	struct btrfs_inode *bi = BTRFS_I(inode);
+	struct btrfs_trans_handle *trans;
+	int ret, end_ret;
+
+	ret = file_permission(file, MAY_WRITE);
+	if (ret)
+		return ret;
+	ret = mnt_want_write_file(file);
+	if (ret)
+		return ret;
+	ret = deny_write_access(file);
+	if (ret)
+		goto drop_write;
+	ret = inode_lock_killable(inode);
+	if (ret)
+		goto allow_write;
+
+	ret = -EROFS;
+	if (btrfs_root_readonly(bi->root))
+		goto unlock;
+	ret = -EEXIST;
+	if (btrfs_blob_sealed(bi))
+		goto unlock;
+	ret = -EBUSY;
+	if (!!inherited != test_bit(BTRFS_INODE_BLOB_BUILDING, &bi->runtime_flags) ||
+	    test_bit(BTRFS_INODE_VERITY_IN_PROGRESS, &bi->runtime_flags))
+		goto unlock;
+	ret = -EOPNOTSUPP;
+	if (IS_VERITY(inode) || IS_ENCRYPTED(inode) || IS_APPEND(inode) ||
+	    IS_IMMUTABLE(inode) || (bi->flags & (BTRFS_INODE_NODATACOW | BTRFS_INODE_NODATASUM)))
+		goto unlock;
+
+	ret = btrfs_wait_ordered_range(bi, 0, (u64)-1);
+	if (ret)
+		goto unlock;
+	trans = btrfs_start_transaction(bi->root, 1);
+	if (IS_ERR(trans)) {
+		ret = PTR_ERR(trans);
+		goto unlock;
+	}
+
+	/*
+	 * A tree-log commit still uses the previous super_for_commit.
+	 * The first sealed item must reach disk with its incompat bit.
+	 */
+	if (!btrfs_fs_incompat(bi->root->fs_info, BLOB_SEAL)) {
+		btrfs_set_log_full_commit(trans);
+		btrfs_set_fs_incompat(bi->root->fs_info, BLOB_SEAL);
+	}
+	if (inherited)
+		memcpy(bi->blob_id, inherited, sizeof(bi->blob_id));
+	else
+		generate_random_uuid(bi->blob_id);
+	/* Publish the ID before readers or writeback can observe the seal. */
+	smp_store_release(&bi->ro_flags, bi->ro_flags | BTRFS_INODE_RO_BLOB_SEAL);
+	inode_inc_iversion(inode);
+	inode_set_ctime_current(inode);
+	set_bit(BTRFS_INODE_NEEDS_FULL_SYNC, &bi->runtime_flags);
+	ret = btrfs_update_inode(trans, bi);
+	if (ret)
+		btrfs_abort_transaction(trans, ret);
+	end_ret = btrfs_end_transaction(trans);
+	if (!ret)
+		ret = end_ret;
+	if (inherited)
+		clear_bit_unlock(BTRFS_INODE_BLOB_BUILDING, &bi->runtime_flags);
+unlock:
+	inode_unlock(inode);
+allow_write:
+	allow_write_access(file);
+drop_write:
+	mnt_drop_write_file(file);
+	return ret;
+}
+
+/* Use a readable descriptor with no outstanding writers, as for fs-verity. */
+int btrfs_seal_blob(struct file *file)
+{
+	int ret;
+
+	if (!blob_seal)
+		return -ENOTTY;
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (file->f_op != &btrfs_file_operations || !(file->f_mode & FMODE_READ))
+		return -EINVAL;
+	ret = wait_for_random_bytes();
+	if (ret)
+		return ret;
+	return install_blob_seal(file, NULL);
+}
+
+/* Never expose a caller-supplied identity setter. */
+int btrfs_get_blob_id(struct file *file, void __user *argp)
+{
+	struct inode *inode = file_inode(file);
+	struct btrfs_inode *bi = BTRFS_I(inode);
+	u8 id[BTRFS_UUID_SIZE];
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (file->f_op != &btrfs_file_operations || !(file->f_mode & FMODE_READ))
+		return -EINVAL;
+	inode_lock_shared(inode);
+	if (!btrfs_blob_sealed(bi)) {
+		inode_unlock_shared(inode);
+		return -ENODATA;
+	}
+	memcpy(id, bi->blob_id, sizeof(id));
+	inode_unlock_shared(inode);
+	return copy_to_user(argp, id, sizeof(id)) ? -EFAULT : 0;
+}
+
+/* Exclude competing writers until the temporary file carries its final seal. */
+static int reserve_blob_clone(struct inode *inode)
+{
+	struct btrfs_inode *bi = BTRFS_I(inode);
+	int ret = 0;
+
+	inode_lock(inode);
+	set_bit(BTRFS_INODE_BLOB_BUILDING, &bi->runtime_flags);
+	/* A racing open must see BUILDING or already count as a writer. */
+	smp_mb__after_atomic();
+	if (atomic_read(&inode->i_writecount) != 1 || inode->i_nlink ||
+	    i_size_read(inode) || inode->i_mapping->nrpages)
+		ret = -EBUSY;
+	inode_unlock(inode);
+	return ret;
+}
+
 /*
  * Keep the internal writable file private. Reopen an accounted read-only
  * file before dropping the writer, and return only the sealed result.
  */
-static struct file *clone_verity_tmpfile(struct file *dir, struct file *src)
+static struct file *clone_sealed_tmpfile(struct file *dir, struct file *src,
+					 bool light)
 {
 	struct inode *inode = file_inode(src);
 	struct file *writer, *reader;
@@ -3903,7 +4046,7 @@ static struct file *clone_verity_tmpfile(struct file *dir, struct file *src)
 	if (src->f_path.mnt != dir->f_path.mnt ||
 	    (!verity_cross_root && BTRFS_I(inode)->root != BTRFS_I(file_inode(dir))->root))
 		return ERR_PTR(-EXDEV);
-	if (!fsverity_get_info(inode))
+	if (light ? !btrfs_blob_sealed(BTRFS_I(inode)) : !fsverity_get_info(inode))
 		return ERR_PTR(-ENODATA);
 
 	ret = mnt_want_write_file(dir);
@@ -3915,6 +4058,13 @@ static struct file *clone_verity_tmpfile(struct file *dir, struct file *src)
 	if (IS_ERR(writer))
 		return writer;
 
+	if (light) {
+		ret = reserve_blob_clone(file_inode(writer));
+		if (ret) {
+			fput(writer);
+			return ERR_PTR(ret);
+		}
+	}
 	len = vfs_clone_file_range(src, 0, writer, 0, 0, 0);
 	if (len != i_size_read(inode)) {
 		fput(writer);
@@ -3925,6 +4075,11 @@ static struct file *clone_verity_tmpfile(struct file *dir, struct file *src)
 	if (IS_ERR(reader))
 		return reader;
 
+	if (light) {
+		ret = install_blob_seal(reader, BTRFS_I(inode)->blob_id);
+		goto out;
+	}
+#ifdef CONFIG_FS_VERITY
 	ret = file_permission(reader, MAY_WRITE);
 	if (!ret) {
 		ret = mnt_want_write_file(reader);
@@ -3933,6 +4088,10 @@ static struct file *clone_verity_tmpfile(struct file *dir, struct file *src)
 			mnt_drop_write_file(reader);
 		}
 	}
+#else
+	ret = -EOPNOTSUPP;
+#endif
+out:
 	if (ret) {
 		fput(reader);
 		return ERR_PTR(ret);
@@ -3941,9 +4100,9 @@ static struct file *clone_verity_tmpfile(struct file *dir, struct file *src)
 }
 
 /* The caller publishes the returned temporary file with linkat(AT_EMPTY_PATH). */
-int btrfs_clone_verity(struct file *dir, int fd)
+int btrfs_clone_sealed(struct file *dir, int fd, bool light)
 {
-	if (!verity_cache)
+	if (light ? !blob_seal : !verity_cache)
 		return -ENOTTY;
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
@@ -3952,9 +4111,8 @@ int btrfs_clone_verity(struct file *dir, int fd)
 
 	if (fd_empty(f))
 		return -EBADF;
-	return FD_ADD(O_CLOEXEC, clone_verity_tmpfile(dir, fd_file(f)));
+	return FD_ADD(O_CLOEXEC, clone_sealed_tmpfile(dir, fd_file(f), light));
 }
-#endif
 
 /* Wait out any in-progress enable. A completed verity seal is permanent. */
 static int read_file_identity(struct inode *inode, u8 *digest, u8 *alg)
@@ -3962,7 +4120,14 @@ static int read_file_identity(struct inode *inode, u8 *digest, u8 *alg)
 	int len;
 
 	inode_lock_shared(inode);
-	len = fsverity_get_digest(inode, digest, alg, NULL);
+	/* Algorithm zero is reserved and cannot match a verity digest. */
+	if (btrfs_blob_sealed(BTRFS_I(inode))) {
+		len = BTRFS_UUID_SIZE;
+		memcpy(digest, BTRFS_I(inode)->blob_id, len);
+		*alg = 0;
+	} else {
+		len = fsverity_get_digest(inode, digest, alg, NULL);
+	}
 	inode_unlock_shared(inode);
 	return len;
 }
@@ -4073,7 +4238,8 @@ static ssize_t btrfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	if (verity_cache && is_sync_kiocb(iocb) &&
 	    !(iocb->ki_flags & (IOCB_DIRECT | IOCB_WAITQ | IOCB_NOWAIT |
 				IOCB_NOIO | IOCB_DONTCACHE)) &&
-	    IS_VERITY(file_inode(iocb->ki_filp)))
+	    (IS_VERITY(file_inode(iocb->ki_filp)) ||
+	     btrfs_blob_sealed(BTRFS_I(file_inode(iocb->ki_filp)))))
 		return filemap_read_mapping(iocb, to, ret, verity_read_mapping(iocb->ki_filp));
 	return filemap_read(iocb, to, ret);
 }

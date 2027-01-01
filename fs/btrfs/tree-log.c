@@ -4661,8 +4661,11 @@ static void fill_inode_item(struct btrfs_trans_handle *trans,
 	btrfs_set_inode_sequence(leaf, item, inode_peek_iversion(vfs_inode));
 	btrfs_set_inode_transid(leaf, item, trans->transid);
 	btrfs_set_inode_rdev(leaf, item, vfs_inode->i_rdev);
-	flags = btrfs_inode_combine_flags(inode->flags, inode->ro_flags);
+	flags = btrfs_inode_combine_flags(inode->flags, btrfs_read_ro_flags(inode));
 	btrfs_set_inode_flags(leaf, item, flags);
+	if ((flags >> 32) & BTRFS_INODE_RO_BLOB_SEAL)
+		write_extent_buffer(leaf, inode->blob_id, (unsigned long)item->reserved,
+				    sizeof(inode->blob_id));
 	btrfs_set_inode_block_group(leaf, item, 0);
 }
 

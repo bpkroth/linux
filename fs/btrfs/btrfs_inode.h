@@ -81,6 +81,7 @@ enum {
 	 * on the same file.
 	 */
 	BTRFS_INODE_VERITY_IN_PROGRESS,
+	BTRFS_INODE_BLOB_BUILDING,
 	/* Set when this inode is a free space inode. */
 	BTRFS_INODE_FREE_SPACE_INODE,
 	/* Set when there are no capabilities in XATTs for the inode. */
@@ -327,6 +328,7 @@ struct btrfs_inode {
 	u32 flags;
 	/* Read-only compatibility flags, upper half of inode_item::flags */
 	u32 ro_flags;
+	u8 blob_id[BTRFS_UUID_SIZE];
 
 	struct btrfs_block_rsv block_rsv;
 
@@ -345,6 +347,23 @@ struct btrfs_inode {
 
 	u64 last_alloc;
 };
+
+static inline u32 btrfs_read_ro_flags(const struct btrfs_inode *inode)
+{
+	/* Match install_blob_seal() so writeback also sees the complete ID. */
+	return smp_load_acquire(&inode->ro_flags);
+}
+
+static inline bool btrfs_blob_sealed(const struct btrfs_inode *inode)
+{
+	return btrfs_read_ro_flags(inode) & BTRFS_INODE_RO_BLOB_SEAL;
+}
+
+static inline bool btrfs_blob_frozen(const struct btrfs_inode *inode)
+{
+	return test_bit_acquire(BTRFS_INODE_BLOB_BUILDING, &inode->runtime_flags) ||
+	       btrfs_blob_sealed(inode);
+}
 
 static inline u64 btrfs_get_first_dir_index_to_log(const struct btrfs_inode *inode)
 {

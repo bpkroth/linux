@@ -1390,7 +1390,7 @@ static int check_inode_item(struct extent_buffer *leaf,
 		return -EUCLEAN;
 	}
 	if (unlikely(!btrfs_fs_rdonly(fs_info) &&
-		     (ro_flags & ~BTRFS_INODE_RO_FLAG_MASK))) {
+		     (ro_flags & ~(BTRFS_INODE_RO_FLAG_MASK | BTRFS_INODE_RO_BLOB_SEAL)))) {
 		inode_item_err(leaf, slot,
 			"unknown ro-compat flags detected on writeable mount: 0x%x",
 			ro_flags);

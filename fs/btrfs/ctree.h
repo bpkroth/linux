@@ -471,6 +471,9 @@ struct btrfs_drop_extents_args {
 	bool extent_inserted;
 };
 
+/* The first 16 reserved bytes in the inode item hold the immutable ID. */
+#define BTRFS_INODE_RO_BLOB_SEAL	(1U << 1)
+
 struct btrfs_file_private {
 	struct inode *verity_source;
 	void *filldir_buf;

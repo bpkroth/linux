@@ -891,6 +891,11 @@ static int btrfs_remap_file_range_prep(struct file *file_in, loff_t pos_in,
 		ASSERT(inode_in->vfs_inode.i_sb == inode_out->vfs_inode.i_sb);
 	}
 
+	/* Dedupe can target a read-only descriptor. */
+	if (btrfs_blob_sealed(inode_out) ||
+	    ((remap_flags & REMAP_FILE_DEDUP) && btrfs_blob_frozen(inode_out)))
+		return -EPERM;
+
 	/* Can only reflink encrypted files if both files are encrypted. */
 	if (IS_ENCRYPTED(&inode_in->vfs_inode) != IS_ENCRYPTED(&inode_out->vfs_inode))
 		return -EINVAL;

@@ -4100,8 +4100,18 @@ static int btrfs_read_locked_inode(struct btrfs_inode *inode, struct btrfs_path 
 
 	btrfs_inode_split_flags(btrfs_inode_flags(leaf, inode_item),
 				&inode->flags, &inode->ro_flags);
+	if (btrfs_blob_sealed(inode))
+		read_extent_buffer(leaf, inode->blob_id, (unsigned long)inode_item->reserved,
+				   sizeof(inode->blob_id));
 
 cache_index:
+	if (btrfs_blob_sealed(inode) &&
+	    (!btrfs_fs_incompat(fs_info, BLOB_SEAL) || !S_ISREG(vfs_inode->i_mode) ||
+	     (inode->ro_flags & BTRFS_INODE_RO_VERITY) ||
+	     !memchr_inv(inode->blob_id, 0, sizeof(inode->blob_id)))) {
+		ret = -EUCLEAN;
+		goto out;
+	}
 	btrfs_update_inode_mapping_flags(inode);
 	btrfs_set_inode_mapping_order(inode);
 
@@ -4284,8 +4294,11 @@ static void fill_inode_item(struct btrfs_trans_handle *trans,
 	btrfs_set_inode_transid(leaf, item, trans->transid);
 	btrfs_set_inode_rdev(leaf, item, inode->i_rdev);
 	flags = btrfs_inode_combine_flags(BTRFS_I(inode)->flags,
-					  BTRFS_I(inode)->ro_flags);
+					  btrfs_read_ro_flags(BTRFS_I(inode)));
 	btrfs_set_inode_flags(leaf, item, flags);
+	if ((flags >> 32) & BTRFS_INODE_RO_BLOB_SEAL)
+		write_extent_buffer(leaf, BTRFS_I(inode)->blob_id,
+				    (unsigned long)item->reserved, BTRFS_UUID_SIZE);
 	btrfs_set_inode_block_group(leaf, item, 0);
 }
 
@@ -5486,6 +5499,8 @@ static int btrfs_setattr(const struct mnt_idmap *idmap, struct dentry *dentry,
 		return ret;
 
 	if (S_ISREG(inode->i_mode) && (attr->ia_valid & ATTR_SIZE)) {
+		if (btrfs_blob_frozen(BTRFS_I(inode)))
+			return -EPERM;
 		ret = btrfs_setsize(inode, attr);
 		if (ret)
 			return ret;
@@ -8117,6 +8132,7 @@ struct inode *btrfs_alloc_inode(struct super_block *sb)
 	ei->last_alloc = 0;
 	ei->flags = 0;
 	ei->ro_flags = 0;
+	memset(ei->blob_id, 0, sizeof(ei->blob_id));
 	/*
 	 * ->index_cnt will be properly initialized later when creating a new
 	 * inode (btrfs_create_new_inode()) or when reading an existing inode

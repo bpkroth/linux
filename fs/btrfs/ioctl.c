@@ -5727,9 +5727,13 @@ long btrfs_ioctl(struct file *file, unsigned int
 		return btrfs_ioctl_set_received_subvol_32(file, argp);
 #endif
 	case BTRFS_IOC_SEND:
+		if (btrfs_fs_incompat(fs_info, BLOB_SEAL))
+			return -EOPNOTSUPP;
 		return _btrfs_ioctl_send(root, argp, false);
 #if defined(CONFIG_64BIT) && defined(CONFIG_COMPAT)
 	case BTRFS_IOC_SEND_32:
+		if (btrfs_fs_incompat(fs_info, BLOB_SEAL))
+			return -EOPNOTSUPP;
 		return _btrfs_ioctl_send(root, argp, true);
 #endif
 	case BTRFS_IOC_GET_DEV_STATS:
@@ -5766,16 +5770,21 @@ long btrfs_ioctl(struct file *file, unsigned int
 		return btrfs_ioctl_get_subvol_rootref(root, argp);
 	case BTRFS_IOC_INO_LOOKUP_USER:
 		return btrfs_ioctl_ino_lookup_user(file, argp);
+	/* Private lab numbers for GET_BLOB_ID, SEAL_BLOB and sealed clones. */
+	case _IOR(BTRFS_IOCTL_MAGIC, 246, __u8[BTRFS_UUID_SIZE]):
+		return btrfs_get_blob_id(file, argp);
+	case _IO(BTRFS_IOCTL_MAGIC, 247):
+		return btrfs_seal_blob(file);
 #ifdef CONFIG_FS_VERITY
-	/* FICLONE_VERITY, private lab number only. */
-	case _IOW(BTRFS_IOCTL_MAGIC, 249, int): {
+	case _IOW(BTRFS_IOCTL_MAGIC, 249, int):
+#endif
+	case _IOW(BTRFS_IOCTL_MAGIC, 248, int): {
 		int fd;
 
 		if (get_user(fd, (int __user *)argp))
 			return -EFAULT;
-		return btrfs_clone_verity(file, fd);
+		return btrfs_clone_sealed(file, fd, _IOC_NR(cmd) == 248);
 	}
-#endif
 	/* Private test number only. No proposed UAPI. */
 	case _IOW(BTRFS_IOCTL_MAGIC, 250, int): {
 		int fd;

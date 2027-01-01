@@ -1910,8 +1910,10 @@ static void fill_stack_inode_item(struct btrfs_trans_handle *trans,
 				       inode_peek_iversion(vfs_inode));
 	btrfs_set_stack_inode_transid(inode_item, trans->transid);
 	btrfs_set_stack_inode_rdev(inode_item, vfs_inode->i_rdev);
-	flags = btrfs_inode_combine_flags(inode->flags, inode->ro_flags);
+	flags = btrfs_inode_combine_flags(inode->flags, btrfs_read_ro_flags(inode));
 	btrfs_set_stack_inode_flags(inode_item, flags);
+	if ((flags >> 32) & BTRFS_INODE_RO_BLOB_SEAL)
+		memcpy(inode_item->reserved, inode->blob_id, sizeof(inode->blob_id));
 	btrfs_set_stack_inode_block_group(inode_item, 0);
 
 	btrfs_set_stack_timespec_sec(&inode_item->atime,
@@ -1967,6 +1969,8 @@ int btrfs_fill_inode(struct btrfs_inode *inode, u32 *rdev)
 	*rdev = btrfs_stack_inode_rdev(inode_item);
 	btrfs_inode_split_flags(btrfs_stack_inode_flags(inode_item),
 				&inode->flags, &inode->ro_flags);
+	if (btrfs_blob_sealed(inode))
+		memcpy(inode->blob_id, inode_item->reserved, sizeof(inode->blob_id));
 
 	inode_set_atime(vfs_inode, btrfs_stack_timespec_sec(&inode_item->atime),
 			btrfs_stack_timespec_nsec(&inode_item->atime));
