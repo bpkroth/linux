@@ -1,6 +1,9 @@
 # FICLONE_VERITY on Btrfs
 
 This is a privileged, default-off VM prototype for a single trust domain.
+The [lighter Btrfs seal comparison](BLOB-SEAL.md) covers the current branch, the private disk format, results and recovery tests.
+Use only disposable guest filesystems.
+The original verity-only timing series is reproducible from commit `6337d4658bd1`.
 The [measurements](RESULTS.md) separate the cost of copying the seal from the benefits of sharing buffered reads.
 The [filesystem comparison](FILESYSTEMS.md) explains which layouts keep independent Btrfs snapshots and where EROFS and composefs can help.
 
@@ -44,7 +47,7 @@ Do not deploy this branch on a host.
 
 ## How the prototype avoids a full scan
 
-1. [clone_verity_tmpfile](../../../fs/btrfs/file.c) creates a kernel-private writable tmpfile, calls vfs_clone_file_range for the entire sealed source and checks for a short clone.
+1. [clone_sealed_tmpfile](../../../fs/btrfs/file.c) creates a kernel-private writable tmpfile, calls vfs_clone_file_range for the entire sealed source and checks for a short clone.
    It opens an accounted read-only file and drops the internal writer synchronously before sealing.
    No userspace writer is handed out.
 2. [fsverity_clone_metadata](../../../fs/verity/enable.c) loads the source descriptor, denies writers and takes the inode and mapping invalidation locks on the destination.
@@ -73,7 +76,7 @@ The metadata operation can be evaluated without the MM changes if the test-only 
 Use the [parent lab's dependencies](../btrfs-immutable-cache/README.md).
 Set SRC to the absolute root of this kernel branch and run from a fresh, writable out-of-tree directory.
 Supply this directory as the guest runners' working directory.
-The runners use a new sparse 5 GiB image per boot and remove only that temporary file.
+The timing runners use a new sparse 5 GiB image per boot and remove only that temporary file.
 
 ```bash
 set -eu
@@ -93,12 +96,12 @@ build_kernel() {
 build_kernel timing "$base/guest.config" experiment
 build_kernel diagnostic "$out/lock.config" debug
 cp "$d"/*.sh .
-for payload in edges bench; do
+for payload in edges bench seals; do
     gcc -pthread -O2 -static -Wall -Wextra -Werror "$d/$payload.c" -o init
     timing/scripts/gen_init_cpio "$base/initramfs.list" > "$payload.cpio"
 done
 for k in experiment debug; do
-    for mode in scoped edges; do
+    for mode in scoped edges seals; do
         log="$k-$mode.log"
         bash run.sh "$mode" "$k" > "$log" 2>&1
         tr -d '\r' < "$log" | grep -Fx "PASS $mode"
