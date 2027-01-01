@@ -478,6 +478,9 @@ struct btrfs_drop_extents_args {
 };
 
 struct btrfs_file_private {
+	/* Whole-file clone advice, protected by the Btrfs inode spinlock. */
+	loff_t clone_willneed;
+	loff_t clone_noreuse;
 	void *filldir_buf;
 	u64 last_index;
 	struct extent_state *llseek_cached_state;

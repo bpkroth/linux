@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
 
 #include <linux/blkdev.h>
+#include <linux/fadvise.h>
 #include <linux/fscrypt.h>
 #include <linux/highmem.h>
 #include <linux/iversion.h>
 #include <linux/moduleparam.h>
 #include <linux/pagevec.h>
+#include <linux/swap.h>
 #include "ctree.h"
 #include "fs.h"
 #include "messages.h"
@@ -714,6 +716,77 @@ static bool clone_cache_verify;
 module_param(clone_cache_verify, bool, 0444);
 MODULE_PARM_DESC(clone_cache_verify, "Require a matching Btrfs data checksum before caching a copy");
 
+static bool clone_cache_move;
+module_param(clone_cache_move, bool, 0444);
+MODULE_PARM_DESC(clone_cache_move, "Transfer verified pages for advised clones (lab only)");
+
+/*
+ * Preserve ordinary fadvise behavior. Only remember advice from offset zero,
+ * scoped to this open file description. Failure to remember advice is benign.
+ */
+int btrfs_clone_fadvise(struct file *file, loff_t offset, loff_t len, int advice)
+{
+	struct btrfs_inode *inode = BTRFS_I(file_inode(file));
+	struct btrfs_file_private *private;
+	struct btrfs_file_private *new = NULL;
+	const loff_t covered = offset ? 0 : (len ?: LLONG_MAX);
+	int ret;
+
+	ret = generic_fadvise(file, offset, len, advice);
+	if (ret || !clone_cache_move)
+		return ret;
+
+	if (advice == POSIX_FADV_NOREUSE ||
+	    (advice == POSIX_FADV_WILLNEED && !i_size_read(file_inode(file))))
+		new = kzalloc_obj(*new);
+
+	spin_lock(&inode->lock);
+	private = file->private_data;
+	if (!private && new) {
+		private = new;
+		private->owner_task = current;
+		file->private_data = private;
+		new = NULL;
+	}
+	if (private) {
+		if (advice == POSIX_FADV_NOREUSE)
+			private->clone_noreuse = covered;
+		else if (advice == POSIX_FADV_WILLNEED)
+			private->clone_willneed = i_size_read(file_inode(file)) ? 0 : covered;
+		else if (advice == POSIX_FADV_NORMAL || advice == POSIX_FADV_DONTNEED) {
+			private->clone_noreuse = 0;
+			private->clone_willneed = 0;
+		}
+	}
+	spin_unlock(&inode->lock);
+	kfree(new);
+	return 0;
+}
+
+/* Consume WILLNEED once. NOREUSE persists like the existing file hint. */
+static bool clone_move_advised(struct file *src, struct file *dst, loff_t len)
+{
+	struct btrfs_file_private *private;
+	struct btrfs_inode *inode = BTRFS_I(file_inode(dst));
+	bool match;
+
+	spin_lock(&inode->lock);
+	private = dst->private_data;
+	match = private && private->clone_willneed >= len;
+	if (private)
+		private->clone_willneed = 0;
+	spin_unlock(&inode->lock);
+	if (!match)
+		return false;
+
+	inode = BTRFS_I(file_inode(src));
+	spin_lock(&inode->lock);
+	private = src->private_data;
+	match = private && private->clone_noreuse >= len;
+	spin_unlock(&inode->lock);
+	return match;
+}
+
 #define BTRFS_CLONE_CACHE_MAX_BYTES	SZ_64M
 
 /* Bound metadata lookahead to one MiB on a 4 KiB page kernel. */
@@ -771,7 +844,21 @@ out:
 	return ret;
 }
 
-/* Skip busy folios. Stop speculating as soon as an allocation fails. */
+/* Only publish bytes matching the checksum of the cloned sector. */
+static bool clone_csum_matches(struct address_space *dst, struct folio *folio,
+			       pgoff_t index, const u8 *expected)
+{
+	struct btrfs_fs_info *fs_info = inode_to_fs_info(dst->host);
+	u8 actual[BTRFS_CSUM_SIZE];
+
+	if (!btrfs_check_block_csum(fs_info, page_to_phys(&folio->page), actual, expected))
+		return true;
+
+	btrfs_warn_rl(fs_info, "clone cache checksum mismatch at page %lu", index);
+	return false;
+}
+
+/* Skip busy folios. Stop speculating as soon as a data allocation fails. */
 static bool clone_cached_folio(struct folio *from, struct address_space *src,
 			       struct address_space *dst, const u8 *expected)
 {
@@ -790,6 +877,16 @@ static bool clone_cached_folio(struct folio *from, struct address_space *src,
 	    folio_maybe_dma_pinned(from) || folio_test_hwpoison(from))
 		goto out;
 
+	if (clone_cache_move) {
+		/* This marker has no inode-specific state on full-page sectors. */
+		if (expected && folio_test_private(from) &&
+		    folio_get_private(from) == (void *)EXTENT_FOLIO_PRIVATE &&
+		    !folio_test_ordered(from) && !folio_test_checked(from) &&
+		    clone_csum_matches(dst, from, from->index, expected))
+			filemap_try_transfer_folio(from, dst);
+		goto out;
+	}
+
 	to = filemap_alloc_folio(gfp, 0, NULL);
 	if (!to) {
 		more = false;
@@ -798,18 +895,8 @@ static bool clone_cached_folio(struct folio *from, struct address_space *src,
 	if (copy_mc_highpage(&to->page, &from->page))
 		goto put;
 
-	/* Validate the private copy before it becomes visible in the mapping. */
-	if (expected) {
-		struct btrfs_fs_info *fs_info = inode_to_fs_info(dst->host);
-		u8 actual[BTRFS_CSUM_SIZE];
-
-		if (btrfs_check_block_csum(fs_info, page_to_phys(&to->page),
-					   actual, expected)) {
-			btrfs_warn_rl(fs_info, "clone cache checksum mismatch at page %lu",
-				      from->index);
-			goto put;
-		}
-	}
+	if (expected && !clone_csum_matches(dst, to, from->index, expected))
+		goto put;
 
 	/* A racing read may already have installed a folio. Never replace it. */
 	ret = filemap_add_folio(dst, to, from->index, gfp);
@@ -852,7 +939,7 @@ static void clone_cached_pages(struct inode *src, struct inode *dst, u64 len)
 	    !filemap_invalidate_trylock_shared(mapping))
 		return;
 
-	if (clone_cache_verify) {
+	if (clone_cache_verify || clone_cache_move) {
 		if ((BTRFS_I(dst)->flags & BTRFS_INODE_NODATASUM) ||
 		    !src->i_mapping->nrpages)
 			goto unlock;
@@ -860,6 +947,8 @@ static void clone_cached_pages(struct inode *src, struct inode *dst, u64 len)
 				GFP_NOWAIT | __GFP_NOWARN);
 		if (!cache)
 			goto unlock;
+		if (clone_cache_move)
+			lru_add_drain();
 	}
 
 	folio_batch_init(&batch);
@@ -900,7 +989,7 @@ unlock:
 }
 
 static noinline int btrfs_clone_files(struct file *file, struct file *file_src,
-					u64 off, u64 olen, u64 destoff)
+					u64 off, u64 olen, u64 destoff, bool seed)
 {
 	struct extent_state *cached_state = NULL;
 	struct inode *inode = file_inode(file);
@@ -910,8 +999,8 @@ static noinline int btrfs_clone_files(struct file *file, struct file *file_src,
 	u64 len = olen;
 	u64 bs = fs_info->sectorsize;
 	u64 end;
-	const bool seed = clone_cache_copy && src != inode && !off && !destoff &&
-			  !i_size_read(inode);
+
+	seed = seed && src != inode && !off && !destoff && !i_size_read(inode);
 
 	/*
 	 * VFS's generic_remap_file_range_prep() protects us from cloning the
@@ -1106,8 +1195,13 @@ loff_t btrfs_remap_file_range(struct file *src_file, loff_t off,
 	if (remap_flags & REMAP_FILE_DEDUP)
 		ret = btrfs_extent_same(&src_inode->vfs_inode, off, len,
 					&dst_inode->vfs_inode, destoff);
-	else
-		ret = btrfs_clone_files(dst_file, src_file, off, len, destoff);
+	else {
+		bool seed = clone_cache_copy;
+
+		if (clone_cache_move)
+			seed = !remap_flags && clone_move_advised(src_file, dst_file, len);
+		ret = btrfs_clone_files(dst_file, src_file, off, len, destoff, seed);
+	}
 
 out_unlock:
 	if (same_inode) {
