@@ -23,6 +23,9 @@
 #include <linux/mount.h>
 #include <linux/random.h>
 #include <linux/uuid.h>
+#include <linux/hashtable.h>
+#include <linux/unaligned.h>
+#include "../mount.h"
 #include "ctree.h"
 #include "direct-io.h"
 #include "disk-io.h"
@@ -3892,6 +3895,71 @@ static bool blob_seal;
 module_param(blob_seal, bool, 0444);
 MODULE_PARM_DESC(blob_seal, "Create immutable IDs on disposable test filesystems");
 
+/* Lab only: one trusted domain per mount. Off even when sealing is enabled. */
+static bool blob_cache;
+module_param(blob_cache, bool, 0444);
+MODULE_PARM_DESC(blob_cache, "Reuse a sealed mapping automatically in a test VM");
+
+static DEFINE_HASHTABLE(blob_owners, 12);
+static DEFINE_SPINLOCK(blob_owners_lock);
+
+/* Eviction removes the weak entry before truncating any pages. */
+void btrfs_forget_blob_owner(struct btrfs_inode *inode)
+{
+	if (!blob_cache || !btrfs_blob_sealed(inode))
+		return;
+	spin_lock(&blob_owners_lock);
+	hash_del(&inode->blob_owner);
+	spin_unlock(&blob_owners_lock);
+}
+
+/*
+ * First eligible reader wins, including a snapshot opened before any source.
+ * A weak entry never pins an inode or its filesystem. igrab() under the index
+ * lock either takes a transient reference or loses to eviction. NULL means
+ * use the caller's native mapping. Never hold this lock over I/O or iput().
+ */
+static struct inode *get_blob_owner(struct file *file)
+{
+	struct inode *inode = file_inode(file);
+	struct btrfs_inode *bi = BTRFS_I(inode);
+	const u64 mount = real_mount(file->f_path.mnt)->mnt_id_unique;
+	const u64 key = get_unaligned_le64(bi->blob_id);
+	struct inode *owner = NULL;
+	struct btrfs_inode *candidate;
+	struct hlist_node *tmp;
+
+	if (!READ_ONCE(inode->i_nlink) || btrfs_root_dead(bi->root))
+		return NULL;
+	spin_lock(&blob_owners_lock);
+	hash_for_each_possible_safe(blob_owners, candidate, tmp, blob_owner, key) {
+		struct inode *other = &candidate->vfs_inode;
+
+		if (candidate->blob_mount != mount || other->i_sb != inode->i_sb ||
+		    (!verity_cross_root && bi->root != candidate->root) ||
+		    memcmp(candidate->blob_id, bi->blob_id, BTRFS_UUID_SIZE) ||
+		    !uid_eq(READ_ONCE(other->i_uid), READ_ONCE(inode->i_uid)) ||
+		    i_size_read(other) != i_size_read(inode))
+			continue;
+		if (other == inode)
+			goto out;
+		if (READ_ONCE(other->i_nlink) && !btrfs_root_dead(candidate->root))
+			owner = igrab(other);
+		if (owner)
+			goto out;
+		hash_del(&candidate->blob_owner);
+	}
+
+	/* A second mount of the same inode must not move the existing entry. */
+	if (hlist_unhashed(&bi->blob_owner)) {
+		bi->blob_mount = mount;
+		hash_add(blob_owners, &bi->blob_owner, key);
+	}
+out:
+	spin_unlock(&blob_owners_lock);
+	return owner;
+}
+
 /* Only the kernel may assign an ID, either fresh or from a sealed whole-file clone. */
 static int install_blob_seal(struct file *file, const u8 *inherited)
 {
@@ -3985,7 +4053,14 @@ int btrfs_seal_blob(struct file *file)
 	ret = wait_for_random_bytes();
 	if (ret)
 		return ret;
-	return install_blob_seal(file, NULL);
+	ret = install_blob_seal(file, NULL);
+	if (!ret && blob_cache && READ_ONCE(file->f_mapping->nrpages)) {
+		struct inode *owner = get_blob_owner(file);
+
+		/* A freshly written original may already have all its data cached. */
+		iput(owner);
+	}
+	return ret;
 }
 
 /* Never expose a caller-supplied identity setter. */
@@ -4235,12 +4310,30 @@ static ssize_t btrfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 			return ret;
 	}
 
-	if (verity_cache && is_sync_kiocb(iocb) &&
+	if ((blob_cache || verity_cache) && is_sync_kiocb(iocb) &&
 	    !(iocb->ki_flags & (IOCB_DIRECT | IOCB_WAITQ | IOCB_NOWAIT |
-				IOCB_NOIO | IOCB_DONTCACHE)) &&
-	    (IS_VERITY(file_inode(iocb->ki_filp)) ||
-	     btrfs_blob_sealed(BTRFS_I(file_inode(iocb->ki_filp)))))
-		return filemap_read_mapping(iocb, to, ret, verity_read_mapping(iocb->ki_filp));
+				IOCB_NOIO | IOCB_DONTCACHE))) {
+		struct file *file = iocb->ki_filp;
+		struct inode *inode = file_inode(file);
+		bool sealed = btrfs_blob_sealed(BTRFS_I(inode));
+
+		if (verity_cache && (sealed || IS_VERITY(inode))) {
+			struct address_space *mapping = verity_read_mapping(file);
+
+			if (mapping != file->f_mapping)
+				return filemap_read_mapping(iocb, to, ret, mapping);
+		}
+		if (blob_cache && sealed && iov_iter_count(to) &&
+		    iocb->ki_pos >= 0 && iocb->ki_pos < i_size_read(inode)) {
+			struct inode *owner = get_blob_owner(file);
+
+			if (owner) {
+				ret = filemap_read_mapping(iocb, to, ret, owner->i_mapping);
+				iput(owner);
+				return ret;
+			}
+		}
+	}
 	return filemap_read(iocb, to, ret);
 }
 
@@ -4248,10 +4341,29 @@ static ssize_t btrfs_file_splice_read(struct file *in, loff_t *ppos,
 				      struct pipe_inode_info *pipe,
 				      size_t len, unsigned int flags)
 {
-	if (btrfs_is_shutdown(inode_to_fs_info(file_inode(in))))
-		return -EIO;
+	struct inode *inode = file_inode(in);
+	struct inode *owner;
+	ssize_t ret;
 
-	return filemap_splice_read(in, ppos, pipe, len, flags);
+	if (btrfs_is_shutdown(inode_to_fs_info(inode)))
+		return -EIO;
+	if (!blob_cache || !btrfs_blob_sealed(BTRFS_I(inode)) ||
+	    !len || *ppos >= i_size_read(inode) || (in->f_flags & O_DIRECT))
+		return filemap_splice_read(in, ppos, pipe, len, flags);
+
+	if (verity_cache) {
+		struct address_space *mapping = verity_read_mapping(in);
+
+		if (mapping != in->f_mapping)
+			return filemap_splice_read_mapping(in, ppos, pipe, len, flags, mapping);
+	}
+	owner = get_blob_owner(in);
+	if (!owner)
+		return filemap_splice_read(in, ppos, pipe, len, flags);
+	ret = filemap_splice_read_mapping(in, ppos, pipe, len, flags, owner->i_mapping);
+	/* A splice caller can hold the pipe lock across this operation. */
+	btrfs_add_delayed_iput(BTRFS_I(owner));
+	return ret;
 }
 
 const struct file_operations btrfs_file_operations = {

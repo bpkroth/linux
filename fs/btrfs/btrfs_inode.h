@@ -329,6 +329,8 @@ struct btrfs_inode {
 	/* Read-only compatibility flags, upper half of inode_item::flags */
 	u32 ro_flags;
 	u8 blob_id[BTRFS_UUID_SIZE];
+	struct hlist_node blob_owner;
+	u64 blob_mount;
 
 	struct btrfs_block_rsv block_rsv;
 

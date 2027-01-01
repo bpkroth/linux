@@ -5653,6 +5653,7 @@ void btrfs_evict_inode(struct inode *inode)
 	int ret;
 
 	trace_btrfs_inode_evict(inode);
+	btrfs_forget_blob_owner(BTRFS_I(inode));
 
 	if (!root)
 		goto clear_inode;
@@ -8133,6 +8134,7 @@ struct inode *btrfs_alloc_inode(struct super_block *sb)
 	ei->flags = 0;
 	ei->ro_flags = 0;
 	memset(ei->blob_id, 0, sizeof(ei->blob_id));
+	INIT_HLIST_NODE(&ei->blob_owner);
 	/*
 	 * ->index_cnt will be properly initialized later when creating a new
 	 * inode (btrfs_create_new_inode()) or when reading an existing inode

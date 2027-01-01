@@ -36,6 +36,7 @@ int btrfs_mark_extent_written(struct btrfs_trans_handle *trans,
 			      struct btrfs_inode *inode, u64 start, u64 end);
 ssize_t btrfs_do_write_iter(struct kiocb *iocb, struct iov_iter *from,
 			    const struct btrfs_ioctl_encoded_io_args *encoded);
+void btrfs_forget_blob_owner(struct btrfs_inode *inode);
 int btrfs_seal_blob(struct file *file);
 int btrfs_get_blob_id(struct file *file, void __user *argp);
 int btrfs_clone_sealed(struct file *dir, int fd, bool light);
