@@ -2666,9 +2666,9 @@ unlock_mapping:
 	return error;
 }
 
-static int filemap_create_folio(struct kiocb *iocb, struct folio_batch *fbatch)
+static int filemap_create_folio(struct kiocb *iocb, struct folio_batch *fbatch,
+				struct address_space *mapping)
 {
-	struct address_space *mapping = iocb->ki_filp->f_mapping;
 	struct folio *folio;
 	int error;
 	unsigned int min_order = mapping_min_folio_order(mapping);
@@ -2734,10 +2734,10 @@ static int filemap_readahead(struct kiocb *iocb, struct file *file,
 }
 
 static int filemap_get_pages(struct kiocb *iocb, size_t count,
-		struct folio_batch *fbatch, bool need_uptodate)
+		struct folio_batch *fbatch, bool need_uptodate,
+		struct address_space *mapping)
 {
 	struct file *filp = iocb->ki_filp;
-	struct address_space *mapping = filp->f_mapping;
 	pgoff_t index = iocb->ki_pos >> PAGE_SHIFT;
 	pgoff_t last_index;
 	struct folio *folio;
@@ -2767,7 +2767,7 @@ retry:
 		filemap_get_read_batch(mapping, index, last_index - 1, fbatch);
 	}
 	if (!folio_batch_count(fbatch)) {
-		err = filemap_create_folio(iocb, fbatch);
+		err = filemap_create_folio(iocb, fbatch, mapping);
 		if (err == AOP_TRUNCATED_PAGE)
 			goto retry;
 		return err;
@@ -2822,24 +2822,23 @@ static void filemap_end_dropbehind_read(struct folio *folio)
 }
 
 /**
- * filemap_read - Read data from the page cache.
- * @iocb: The iocb to read.
+ * filemap_read_mapping - Read a separately owned immutable mapping.
+ * @iocb: Logical file, position, request flags and readahead state.
  * @iter: Destination for the data.
- * @already_read: Number of bytes already read by the caller.
+ * @already_read: Bytes already read by the caller.
+ * @mapping: Pinned data mapping with the same length and contents.
  *
- * Copies data from the page cache.  If the data is not currently present,
- * uses the readahead and read_folio address_space operations to fetch it.
+ * The filesystem must guarantee equivalence for the entire read and
+ * support read_folio and readahead with the logical file and data mapping
+ * belonging to different inodes. Keep f_mapping and atime on the opener.
  *
- * Return: Total number of bytes copied, including those already read by
- * the caller.  If an error happens before any bytes are copied, returns
- * a negative error number.
+ * Return: As for filemap_read().
  */
-ssize_t filemap_read(struct kiocb *iocb, struct iov_iter *iter,
-		ssize_t already_read)
+ssize_t filemap_read_mapping(struct kiocb *iocb, struct iov_iter *iter,
+		ssize_t already_read, struct address_space *mapping)
 {
 	struct file *filp = iocb->ki_filp;
 	struct file_ra_state *ra = &filp->f_ra;
-	struct address_space *mapping = filp->f_mapping;
 	struct inode *inode = mapping->host;
 	struct folio_batch fbatch;
 	int i, error = 0;
@@ -2871,7 +2870,7 @@ ssize_t filemap_read(struct kiocb *iocb, struct iov_iter *iter,
 		if (unlikely(iocb->ki_pos >= i_size_read(inode)))
 			break;
 
-		error = filemap_get_pages(iocb, iter->count, &fbatch, false);
+		error = filemap_get_pages(iocb, iter->count, &fbatch, false, mapping);
 		if (error < 0)
 			break;
 
@@ -2946,6 +2945,26 @@ put_folios:
 	file_accessed(filp);
 	ra->prev_pos = last_pos;
 	return already_read ? already_read : error;
+}
+EXPORT_SYMBOL_GPL(filemap_read_mapping);
+
+/**
+ * filemap_read - Read data from the page cache.
+ * @iocb: The iocb to read.
+ * @iter: Destination for the data.
+ * @already_read: Number of bytes already read by the caller.
+ *
+ * Copies data from the page cache.  If the data is not currently present,
+ * uses the readahead and read_folio address_space operations to fetch it.
+ *
+ * Return: Total number of bytes copied, including those already read by
+ * the caller.  If an error happens before any bytes are copied, returns
+ * a negative error number.
+ */
+ssize_t filemap_read(struct kiocb *iocb, struct iov_iter *iter,
+		ssize_t already_read)
+{
+	return filemap_read_mapping(iocb, iter, already_read, iocb->ki_filp->f_mapping);
 }
 EXPORT_SYMBOL_GPL(filemap_read);
 
@@ -3154,7 +3173,7 @@ ssize_t filemap_splice_read(struct file *in, loff_t *ppos,
 			break;
 
 		iocb.ki_pos = *ppos;
-		error = filemap_get_pages(&iocb, len, &fbatch, true);
+		error = filemap_get_pages(&iocb, len, &fbatch, true, in->f_mapping);
 		if (error < 0)
 			break;
 
