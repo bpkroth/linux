@@ -18,6 +18,8 @@
 #include <linux/uio.h>
 #include <linux/iversion.h>
 #include <linux/fsverity.h>
+#include <linux/file.h>
+#include <linux/moduleparam.h>
 #include "ctree.h"
 #include "direct-io.h"
 #include "disk-io.h"
@@ -1470,6 +1472,7 @@ int btrfs_release_file(struct inode *inode, struct file *filp)
 	struct btrfs_file_private *private = filp->private_data;
 
 	if (private) {
+		iput(private->verity_source);
 		kfree(private->filldir_buf);
 		btrfs_free_extent_state(private->llseek_cached_state);
 		kfree(private);
@@ -3869,6 +3872,111 @@ static int btrfs_file_open(struct inode *inode, struct file *filp)
 	return generic_file_open(inode, filp);
 }
 
+/* Private VM experiment. No automatic matching of unrelated files. */
+static bool verity_cache;
+module_param(verity_cache, bool, 0444);
+MODULE_PARM_DESC(verity_cache, "Allow explicit immutable read-cache binding in a test VM");
+
+/* Wait out any in-progress enable. A completed verity seal is permanent. */
+static int read_file_identity(struct inode *inode, u8 *digest, u8 *alg)
+{
+	int len;
+
+	inode_lock_shared(inode);
+	len = fsverity_get_digest(inode, digest, alg, NULL);
+	inode_unlock_shared(inode);
+	return len;
+}
+
+/*
+ * The binding is write-once on an open file description. Only an inode
+ * reference is needed: no struct file cycles and no reference per folio.
+ */
+int btrfs_bind_verity_cache(struct file *file, int fd)
+{
+	struct inode *inode = file_inode(file);
+	struct btrfs_inode *bi = BTRFS_I(inode);
+	u8 from[FS_VERITY_MAX_DIGEST_SIZE], to[FS_VERITY_MAX_DIGEST_SIZE];
+	struct btrfs_file_private *new, *private;
+	struct inode *source;
+	struct file *donor;
+	u8 from_alg, to_alg;
+	int n, m, ret;
+	loff_t pos = 0;
+
+	if (!verity_cache)
+		return -ENOTTY;
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
+	CLASS(fd, f)(fd);
+
+	if (fd_empty(f))
+		return -EBADF;
+	donor = fd_file(f);
+	source = file_inode(donor);
+	if (file->f_op != &btrfs_file_operations ||
+	    donor->f_op != &btrfs_file_operations || source == inode ||
+	    !(file->f_mode & FMODE_READ) || !(donor->f_mode & FMODE_READ) ||
+	    (file->f_flags | donor->f_flags) & O_DIRECT)
+		return -EINVAL;
+	if (file->f_path.mnt != donor->f_path.mnt ||
+	    bi->root != BTRFS_I(source)->root ||
+	    !uid_eq(inode->i_uid, source->i_uid))
+		return -EXDEV;
+	ret = rw_verify_area(READ, donor, &pos, i_size_read(source));
+	if (ret)
+		return ret;
+	ret = rw_verify_area(READ, file, &pos, i_size_read(inode));
+	if (ret)
+		return ret;
+
+	n = read_file_identity(source, from, &from_alg);
+	m = read_file_identity(inode, to, &to_alg);
+	if (n <= 0 || m <= 0)
+		return -ENODATA;
+	if (n != m || from_alg != to_alg || i_size_read(source) != i_size_read(inode) ||
+	    memcmp(from, to, n))
+		return -EBADE;
+
+	new = kzalloc_obj(*new);
+	if (!new)
+		return -ENOMEM;
+	ihold(source);
+	/* SEEK_HOLE also installs private_data under this lock. */
+	spin_lock(&bi->lock);
+	private = file->private_data;
+	if (!private) {
+		private = new;
+		file->private_data = new;
+		new = NULL;
+	}
+	if (private->verity_source)
+		ret = -EALREADY;
+	else
+		private->verity_source = source;
+	spin_unlock(&bi->lock);
+	if (ret)
+		iput(source);
+	kfree(new);
+	return ret;
+}
+
+/* The caller's file reference excludes final release throughout the read. */
+static struct address_space *verity_read_mapping(struct file *file)
+{
+	struct btrfs_inode *inode = BTRFS_I(file_inode(file));
+	struct btrfs_file_private *private;
+	struct address_space *mapping = file->f_mapping;
+
+	spin_lock(&inode->lock);
+	private = file->private_data;
+	if (private && private->verity_source)
+		mapping = private->verity_source->i_mapping;
+	spin_unlock(&inode->lock);
+	return mapping;
+}
+
 static ssize_t btrfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	ssize_t ret = 0;
@@ -3883,6 +3991,11 @@ static ssize_t btrfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 			return ret;
 	}
 
+	if (verity_cache && is_sync_kiocb(iocb) &&
+	    !(iocb->ki_flags & (IOCB_DIRECT | IOCB_WAITQ | IOCB_NOWAIT |
+				IOCB_NOIO | IOCB_DONTCACHE)) &&
+	    IS_VERITY(file_inode(iocb->ki_filp)))
+		return filemap_read_mapping(iocb, to, ret, verity_read_mapping(iocb->ki_filp));
 	return filemap_read(iocb, to, ret);
 }
 

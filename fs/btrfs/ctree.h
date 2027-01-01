@@ -472,6 +472,7 @@ struct btrfs_drop_extents_args {
 };
 
 struct btrfs_file_private {
+	struct inode *verity_source;
 	void *filldir_buf;
 	u64 last_index;
 	struct extent_state *llseek_cached_state;

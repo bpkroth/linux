@@ -5766,6 +5766,14 @@ long btrfs_ioctl(struct file *file, unsigned int
 		return btrfs_ioctl_get_subvol_rootref(root, argp);
 	case BTRFS_IOC_INO_LOOKUP_USER:
 		return btrfs_ioctl_ino_lookup_user(file, argp);
+	/* Private test number only. No proposed UAPI. */
+	case _IOW(BTRFS_IOCTL_MAGIC, 250, int): {
+		int fd;
+
+		if (get_user(fd, (int __user *)argp))
+			return -EFAULT;
+		return btrfs_bind_verity_cache(file, fd);
+	}
 	case FS_IOC_ENABLE_VERITY:
 		return fsverity_ioctl_enable(file, (const void __user *)argp);
 	case FS_IOC_MEASURE_VERITY:
