@@ -1,7 +1,8 @@
 # FICLONE_VERITY on Btrfs
 
 This is a privileged, default-off VM prototype for a single trust domain.
-The [lighter Btrfs seal comparison](BLOB-SEAL.md) covers the current branch, the private disk format, results and recovery tests.
+The [automatic cache experiment](AUTO-CACHE.md) covers this branch, snapshot-first reads, ordinary CLI tools and measured performance.
+The [lighter Btrfs seal comparison](BLOB-SEAL.md) covers the inherited private disk format, results and recovery tests.
 Use only disposable guest filesystems.
 The original verity-only timing series is reproducible from commit `6337d4658bd1`.
 The [measurements](RESULTS.md) separate the cost of copying the seal from the benefits of sharing buffered reads.
