@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/btrfs.h>
+#include <linux/fiemap.h>
 #include <linux/fs.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,24 +19,35 @@
 #include <unistd.h>
 
 #define PAGE_BYTES 4096
-#define FILE_BYTES (8UL << 20)
-#define PAGES (FILE_BYTES / PAGE_BYTES)
+#define MAX_BYTES (8UL << 20)
+#define MAX_WIDTH 8
 #define COPIES 8
 #define SECTOR_BYTES 512
 #define PFN_MASK ((1ULL << 55) - 1)
 
-#define MAX_FILES ((COPIES + 1) * (COPIES + 2) / 2)
+#define MAX_FILES (MAX_WIDTH * (COPIES + 1) * (COPIES + 2) / 2)
 
-static unsigned char content[COPIES + 1][FILE_BYTES], buf[FILE_BYTES];
-static uint64_t frames[MAX_FILES][PAGES];
+static size_t file_bytes = MAX_BYTES;
+static int width = 1;
+static int sizes;
+static unsigned char data[(COPIES + 1) * MAX_BYTES], buf[MAX_BYTES];
+static uint64_t frames[MAX_FILES][MAX_BYTES / PAGE_BYTES];
 static const char *mode;
 static const char *scenario;
 static int top;
 
-/* Each new generation can add one new object and inherit all previous ones. */
+/* Each object in a batch owns a different slice of the test pattern. */
+static unsigned char *content(int obj)
+{
+	return data + obj * file_bytes;
+}
+
+/* A growing history adds one batch and inherits all previous objects. */
 static int last_object(int gen)
 {
-	return (!strcmp(scenario, "incremental") || !strcmp(scenario, "fresh")) ? gen : 0;
+	if (sizes || !strcmp(scenario, "incremental") || !strcmp(scenario, "fresh"))
+		return (gen + 1) * width - 1;
+	return 0;
 }
 
 /* A failed assertion ends the guest. The launcher requires a PASS record. */
@@ -84,29 +96,40 @@ static int payload(int i, int obj, int flags)
 static void publish(int obj)
 {
 	struct btrfs_ioctl_vol_args args = { 0 };
-	unsigned char *original = content[obj];
+	unsigned char *original = content(obj);
 	int fd;
 
-	snprintf(args.name, sizeof(args.name), "gen%d", obj);
+	snprintf(args.name, sizeof(args.name), "gen%d", obj / width);
 	if (!strcmp(scenario, "subvol"))
 		CHECK(ioctl(top, BTRFS_IOC_SUBVOL_CREATE, &args) == 0);
-	else
+	else if (!(obj % width))
 		CHECK(!mkdir(args.name, 0700));
-	fd = payload(obj, obj, O_CREAT | O_EXCL | O_RDWR);
-	CHECK(write(fd, original, FILE_BYTES) == FILE_BYTES);
+	fd = payload(obj / width, obj, O_CREAT | O_EXCL | O_RDWR);
+	CHECK(write(fd, original, file_bytes) == (ssize_t)file_bytes);
 	/* Let the ordinary reflink path handle any outstanding writeback. */
-	if (!strcmp(scenario, "fresh")) {
+	if (sizes || !strcmp(scenario, "fresh")) {
 		CHECK(!close(fd));
 		return;
 	}
 	CHECK(fdatasync(fd) == 0);
 	CHECK(close(fd) == 0);
-	fd = payload(obj, obj, O_RDONLY);
-	CHECK(pread(fd, buf, FILE_BYTES, 0) == FILE_BYTES);
-	CHECK(!memcmp(buf, original, FILE_BYTES));
+	fd = payload(obj / width, obj, O_RDONLY);
+	CHECK(pread(fd, buf, file_bytes, 0) == (ssize_t)file_bytes);
+	CHECK(!memcmp(buf, original, file_bytes));
 	if (!strcmp(scenario, "cold"))
 		CHECK(!posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED));
 	CHECK(!close(fd));
+}
+
+/* Publish each object once. The synced batch flushes once per generation. */
+static void add_generation(int gen)
+{
+	int start = gen ? last_object(gen - 1) + 1 : 0;
+
+	for (int obj = start; obj <= last_object(gen); obj++)
+		publish(obj);
+	if (!strcmp(scenario, "sizes-sync"))
+		CHECK(!syncfs(top));
 }
 
 /* Ordinary file clones stay in one subvolume. A separate control snapshots a whole root. */
@@ -132,8 +155,8 @@ static uint64_t clone_one(int i, int obj)
 		dst = payload(i, obj, O_RDWR | O_CREAT | O_EXCL);
 		start = now();
 		if (!strcmp(mode, "move")) {
-			CHECK(!posix_fadvise(src, 0, FILE_BYTES, POSIX_FADV_NOREUSE));
-			CHECK(!posix_fadvise(dst, 0, FILE_BYTES, POSIX_FADV_WILLNEED));
+			CHECK(!posix_fadvise(src, 0, file_bytes, POSIX_FADV_NOREUSE));
+			CHECK(!posix_fadvise(dst, 0, file_bytes, POSIX_FADV_WILLNEED));
 		}
 		CHECK(!ioctl(dst, FICLONE, src));
 		ns = now() - start;
@@ -146,13 +169,13 @@ static uint64_t clone_one(int i, int obj)
 /* Reopen the path for buffered reads. Verify every byte independently of the timing. */
 static uint64_t read_one(int i, int obj)
 {
-	unsigned char *original = content[obj];
+	unsigned char *original = content(obj);
 	int fd = payload(i, obj, O_RDONLY);
 	uint64_t start = now(), ns;
 
-	CHECK(pread(fd, buf, FILE_BYTES, 0) == FILE_BYTES);
+	CHECK(pread(fd, buf, file_bytes, 0) == (ssize_t)file_bytes);
 	ns = now() - start;
-	CHECK(!memcmp(buf, original, FILE_BYTES));
+	CHECK(!memcmp(buf, original, file_bytes));
 	CHECK(!close(fd));
 	return ns;
 }
@@ -170,6 +193,7 @@ static int compare(const void *a, const void *b)
 static void check_frames(int last)
 {
 	void *maps[MAX_FILES];
+	size_t pages = (file_bytes + PAGE_BYTES - 1) / PAGE_BYTES;
 	int pm = open("/proc/self/pagemap", O_RDONLY);
 	uint64_t *all = malloc(sizeof(frames));
 	size_t count = 0, common = 0, unique = 0;
@@ -180,22 +204,23 @@ static void check_frames(int last)
 	for (int obj = 0; obj <= last_object(last); obj++) {
 		int base = slot;
 
-		for (int i = obj; i <= last; i++, slot++) {
+		for (int i = obj / width; i <= last; i++, slot++) {
 			int fd = payload(i, obj, O_RDONLY);
 			uint64_t *row = frames[slot];
 			off_t offset;
 
-			maps[slot] = mmap(NULL, FILE_BYTES, PROT_READ, MAP_SHARED, fd, 0);
+			maps[slot] = mmap(NULL, file_bytes, PROT_READ, MAP_SHARED, fd, 0);
 			CHECK(maps[slot] != MAP_FAILED);
-			CHECK(!memcmp(maps[slot], content[obj], FILE_BYTES));
+			CHECK(!memcmp(maps[slot], content(obj), file_bytes));
 			offset = (uintptr_t)maps[slot] / PAGE_BYTES * sizeof(*row);
-			CHECK(pread(pm, row, sizeof(frames[0]), offset) == sizeof(frames[0]));
-			for (size_t j = 0; j < PAGES; j++) {
+			CHECK(pread(pm, row, pages * sizeof(*row), offset) ==
+			      (ssize_t)(pages * sizeof(*row)));
+			for (size_t j = 0; j < pages; j++) {
 				CHECK(row[j] & (1ULL << 63));
 				row[j] &= PFN_MASK;
 				CHECK(row[j]);
 				all[count++] = row[j];
-				if (i != obj && row[j] == frames[base][j])
+				if (i != obj / width && row[j] == frames[base][j])
 					common++;
 			}
 			CHECK(!close(fd));
@@ -207,7 +232,7 @@ static void check_frames(int last)
 	printf("FRAMES mapped=%zu unique=%zu matching_source=%zu probe_io=%llu\n",
 	       count, unique, common, disk() - before);
 	for (int i = 0; i < slot; i++)
-		CHECK(!munmap(maps[i], FILE_BYTES));
+		CHECK(!munmap(maps[i], file_bytes));
 	CHECK(!close(pm));
 	free(all);
 }
@@ -215,7 +240,7 @@ static void check_frames(int last)
 /* This control alone mutates published files, in a separate boot. */
 static void isolation(void)
 {
-	unsigned char *original = content[0];
+	unsigned char *original = content(0);
 	unsigned char a = original[0] ^ 0xff, b = original[PAGE_BYTES] ^ 0x55;
 	int src, first;
 
@@ -236,7 +261,7 @@ static void isolation(void)
 		for (int i = 0; i <= 2; i++) {
 			int fd = payload(i, 0, O_RDONLY);
 
-			CHECK(pread(fd, buf, FILE_BYTES, 0) == FILE_BYTES);
+			CHECK(pread(fd, buf, file_bytes, 0) == (ssize_t)file_bytes);
 			if (i == 0) {
 				CHECK(buf[PAGE_BYTES] == b);
 				buf[PAGE_BYTES] = original[PAGE_BYTES];
@@ -245,7 +270,7 @@ static void isolation(void)
 				CHECK(buf[0] == a);
 				buf[0] = original[0];
 			}
-			CHECK(!memcmp(buf, original, FILE_BYTES));
+			CHECK(!memcmp(buf, original, file_bytes));
 			CHECK(!close(fd));
 		}
 		if (pass == 0) {
@@ -267,7 +292,7 @@ static void unchanged(void)
 
 	for (int i = 1; i <= COPIES; i++) {
 		if (last_object(i))
-			publish(i);
+			add_generation(i);
 		for (int obj = 0; obj <= last_object(i - 1); obj++) {
 			prev = disk();
 			clone_ns += clone_one(i, obj);
@@ -287,7 +312,7 @@ static void unchanged(void)
 	}
 	prev = disk();
 	for (int obj = 0; obj <= last_object(COPIES); obj++)
-		read_one(obj, obj);
+		read_one(obj / width, obj);
 	source_io = disk() - prev;
 	prev = disk();
 	for (int i = COPIES; i > 0; i--)
@@ -297,6 +322,52 @@ static void unchanged(void)
 	printf("ROW %s %s %llu %llu %llu %llu %lu %lu %lu\n", mode, scenario,
 	       clone_io, first_io, source_io, again_io, clone_ns, first_ns, again_ns);
 	check_frames(COPIES);
+}
+
+/* Query inline storage after the measured phases and frame sampling. */
+static void inspect_extents(void)
+{
+	struct fiemap *fm = calloc(1, sizeof(*fm) + sizeof(struct fiemap_extent));
+	int inlined = 0, files = 0;
+
+	CHECK(fm && !syncfs(top));
+	for (int i = 0; i <= COPIES; i++) {
+		for (int obj = 0; obj <= last_object(i); obj++) {
+			int fd = payload(i, obj, O_RDONLY);
+
+			fm->fm_start = 0;
+			fm->fm_length = file_bytes;
+			fm->fm_flags = 0;
+			fm->fm_extent_count = 1;
+			CHECK(!ioctl(fd, FS_IOC_FIEMAP, fm));
+			CHECK(fm->fm_mapped_extents == 1);
+			if (fm->fm_extents[0].fe_flags & FIEMAP_EXTENT_DATA_INLINE)
+				inlined++;
+			files++;
+			CHECK(!close(fd));
+		}
+	}
+	printf("LAYOUT files=%d inline=%d\n", files, inlined);
+	free(fm);
+}
+
+/* Each size starts a new history. Rotate through distinct objects in each cohort. */
+static void run_case(unsigned int *seed)
+{
+	CHECK(width * file_bytes <= MAX_BYTES);
+	for (int obj = 0; obj <= last_object(COPIES); obj++) {
+		for (size_t i = 0; i < file_bytes; i++) {
+			*seed ^= *seed << 13;
+			*seed ^= *seed >> 17;
+			*seed ^= *seed << 5;
+			content(obj)[i] = *seed;
+		}
+	}
+	add_generation(0);
+	if (!strcmp(scenario, "isolation"))
+		isolation();
+	else
+		unchanged();
 }
 
 /* All state is synthetic. Formatting and lifetime of the raw disk belong to run.sh. */
@@ -319,19 +390,25 @@ int main(int argc, char **argv)
 	CHECK(!chdir("/mnt") && sysconf(_SC_PAGESIZE) == PAGE_BYTES);
 	top = open(".", O_RDONLY | O_DIRECTORY);
 	CHECK(top >= 0);
-	for (int obj = 0; obj <= last_object(COPIES); obj++) {
-		for (size_t i = 0; i < FILE_BYTES; i++) {
-			x ^= x << 13;
-			x ^= x >> 17;
-			x ^= x << 5;
-			content[obj][i] = x;
+	sizes = !strcmp(scenario, "sizes") || !strcmp(scenario, "sizes-sync");
+	if (sizes) {
+		static const int kib[] = { 1, 2, 3, 4, 6, 16, 64, 8192 };
+
+		for (size_t i = 0; i < sizeof(kib) / sizeof(*kib); i++) {
+			char dir[32];
+
+			file_bytes = kib[i] * 1024UL;
+			width = file_bytes == MAX_BYTES ? 1 : MAX_WIDTH;
+			printf("SIZE kib=%d width=%d\n", kib[i], width);
+			snprintf(dir, sizeof(dir), "size%d", kib[i]);
+			CHECK(!mkdir(dir, 0700) && !chdir(dir));
+			run_case(&x);
+			inspect_extents();
+			CHECK(!fchdir(top));
 		}
+	} else {
+		run_case(&x);
 	}
-	publish(0);
-	if (!strcmp(scenario, "isolation"))
-		isolation();
-	else
-		unchanged();
 	f = fopen("/proc/filecow_stats", "r");
 	if (f) {
 		while (fgets(line, sizeof(line), f))

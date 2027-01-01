@@ -1,0 +1,170 @@
+Subject: [LAB] btrfs: check each sector before trying filecow sharing
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Apply after filecow-ficlone.patch only. Port the destination-checksum
+lookup from the v7.0 lab (dcbea3c21de8) and cover zero-padded tails.
+Require a full preflight including inherited aliases on each clone.
+Enable with btrfs.filecow_verify=1 in addition to the two sharing flags.
+
+This isolates scan cost in a single-writer VM. There is a gap between
+unlocking individual folios and attaching the layer.
+
+Codex assisted with the prototype and tests.
+---
+diff --git a/fs/btrfs/reflink.c b/fs/btrfs/reflink.c
+index 1de92f04d19db19f4f0159f98185e2561d77197a..e1fea9b9087790be98f1b11cd6668a10fc169bf5 100644
+--- a/fs/btrfs/reflink.c
++++ b/fs/btrfs/reflink.c
+@@ -7,0 +8 @@
++#include <linux/highmem.h>
+@@ -13,0 +15,2 @@
++#include "extent_io.h"
++#include "extent_map.h"
+@@ -25,0 +29,4 @@
++
++static bool filecow_verify;
++module_param(filecow_verify, bool, 0444);
++MODULE_PARM_DESC(filecow_verify, "Require all cloned sectors to match before sharing");
+@@ -706,0 +714,134 @@
++#define BTRFS_CLONE_CACHE_MAX_BYTES	SZ_64M
++
++/* Bound metadata lookahead to one MiB on a 4 KiB page kernel. */
++#define CLONE_CSUM_PAGES	256
++
++struct clone_csums {
++	pgoff_t first;
++	pgoff_t end;
++	DECLARE_BITMAP(present, CLONE_CSUM_PAGES);
++	u8 sums[];
++};
++
++/*
++ * Query the destination's mapping, including any offset into a shared
++ * extent. Never hold a source folio lock while searching metadata trees.
++ * A zero bit forces normal read I/O, including for encoded data and holes.
++ */
++static int load_clone_csums(struct inode *dst, struct clone_csums *cache,
++			    pgoff_t index)
++{
++	struct btrfs_fs_info *fs_info = inode_to_fs_info(dst);
++	const u64 pos = (u64)index << PAGE_SHIFT;
++	const u64 limit = min_t(u64, ALIGN(i_size_read(dst), PAGE_SIZE) - pos,
++				(u64)CLONE_CSUM_PAGES << PAGE_SHIFT);
++	struct btrfs_root *root;
++	struct extent_map *em;
++	u64 disk;
++	u64 len;
++	int ret = 0;
++
++	em = btrfs_get_extent(BTRFS_I(dst), NULL, pos, limit);
++	if (IS_ERR(em))
++		return PTR_ERR(em);
++
++	len = round_down(min(limit, btrfs_extent_map_end(em) - pos), PAGE_SIZE);
++	cache->first = index;
++	cache->end = index + (len >> PAGE_SHIFT);
++	bitmap_zero(cache->present, CLONE_CSUM_PAGES);
++
++	if (!len || em->disk_bytenr >= EXTENT_MAP_LAST_BYTE ||
++	    btrfs_extent_map_is_compressed(em) ||
++	    (em->flags & (EXTENT_FLAG_PREALLOC | EXTENT_FLAG_PINNED)))
++		goto out;
++
++	disk = btrfs_extent_map_block_start(em) + (pos - em->start);
++	root = btrfs_csum_root(fs_info, disk);
++	if (!root) {
++		ret = -EIO;
++		goto out;
++	}
++	ret = btrfs_lookup_csums_bitmap(root, NULL, disk, disk + len - 1,
++					cache->sums, cache->present);
++out:
++	btrfs_free_extent_map(em);
++	return ret;
++}
++
++/* Only publish bytes matching the checksum of the cloned sector. */
++static bool clone_csum_matches(struct address_space *dst, struct folio *folio,
++			       pgoff_t index, const u8 *expected)
++{
++	struct btrfs_fs_info *fs_info = inode_to_fs_info(dst->host);
++	u8 actual[BTRFS_CSUM_SIZE];
++
++	if (!btrfs_check_block_csum(fs_info, page_to_phys(&folio->page), actual, expected))
++		return true;
++
++	btrfs_warn_rl(fs_info, "clone cache checksum mismatch at page %lu", index);
++	return false;
++}
++
++/* For partial EOF require both the entire sector checksum and zero padding. */
++static bool filecow_zero_tail(struct folio *folio, size_t tail)
++{
++	void *data;
++	bool zero;
++
++	if (!tail)
++		return true;
++	data = kmap_local_folio(folio, 0);
++	zero = !memchr_inv(data + tail, 0, PAGE_SIZE - tail);
++	kunmap_local(data);
++	return zero;
++}
++
++/*
++ * Preflight every cached sector, including inherited aliases. This costs
++ * a full scan on each clone. It relies on the write-once VM workload:
++ * the individual folio locks do not span the later layer attachment.
++ */
++static bool filecow_verify_clone(struct inode *src, struct inode *dst, u64 bytes)
++{
++	struct btrfs_fs_info *fs_info = inode_to_fs_info(dst);
++	const pgoff_t pages = DIV_ROUND_UP(bytes, PAGE_SIZE);
++	struct clone_csums *cache;
++	bool valid = false;
++	pgoff_t i;
++
++	if (!bytes || bytes > BTRFS_CLONE_CACHE_MAX_BYTES ||
++	    (BTRFS_I(dst)->flags & BTRFS_INODE_NODATASUM))
++		return false;
++	cache = kzalloc(struct_size(cache, sums, CLONE_CSUM_PAGES * fs_info->csum_size),
++			GFP_NOFS);
++	if (!cache)
++		return false;
++
++	for (i = 0; i < pages; i++) {
++		struct folio *folio;
++		const u8 *expected;
++		pgoff_t slot;
++
++		if (i >= cache->end && load_clone_csums(dst, cache, i))
++			break;
++		slot = i - cache->first;
++		if (i >= cache->end || !test_bit(slot, cache->present))
++			break;
++		expected = cache->sums + slot * fs_info->csum_size;
++		folio = __filemap_get_folio(src->i_mapping, i, FGP_LOCK | FGP_NOWAIT, GFP_NOWAIT);
++		if (IS_ERR(folio))
++			break;
++		valid = !folio_test_large(folio) && folio_test_uptodate(folio) &&
++			!folio_test_dirty(folio) && !folio_test_writeback(folio) &&
++			!folio_mapped(folio) && !folio_maybe_dma_pinned(folio) &&
++			(i + 1 < pages || filecow_zero_tail(folio, offset_in_page(bytes))) &&
++			clone_csum_matches(dst->i_mapping, folio, i, expected);
++		folio_unlock(folio);
++		folio_put(folio);
++		if (!valid)
++			break;
++	}
++	kfree(cache);
++	return i == pages;
++}
++
+@@ -721 +862 @@
+-			   bs == PAGE_SIZE && IS_ALIGNED(olen, PAGE_SIZE) &&
++			   bs == PAGE_SIZE && (filecow_verify || IS_ALIGNED(olen, PAGE_SIZE)) &&
+@@ -793 +934,2 @@
+-	    !filemap_check_wb_err(src->i_mapping, 0)) {
++	    !filemap_check_wb_err(src->i_mapping, 0) &&
++	    (!filecow_verify || filecow_verify_clone(src, inode, olen))) {

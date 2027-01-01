@@ -4,7 +4,8 @@ set -eu
 mode=${1:?kernel mode required}
 scenario=${2:?workload required}
 case "$scenario" in
-    fanout | incremental | fresh | chain | deferred | cold | subvol | isolation) ;;
+    fanout | incremental | fresh | sizes | sizes-sync) ;;
+    chain | deferred | cold | subvol | isolation) ;;
     *) exit 2 ;;
 esac
 kernel=$mode
@@ -12,6 +13,10 @@ param=
 case "$mode" in
     mainline | stock) ;;
     filecow) param=filecow=1 ;;
+    verified)
+        kernel=adapted
+        param="filecow=1 btrfs.filecow_ficlone=1 btrfs.filecow_verify=1"
+        ;;
     adapted) param="filecow=1 btrfs.filecow_ficlone=1" ;;
     disabled)
         kernel=adapted
