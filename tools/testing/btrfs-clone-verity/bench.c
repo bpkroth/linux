@@ -14,7 +14,7 @@ static size_t bytes;
 static int count, total;
 static int originals[MAX_BLOBS], targets[ROOTS];
 static int top, store;
-static int links, ordinary, rescan, bind_live, bind_snap;
+static int links, ordinary, rescan, bind_live, bind_snap, light;
 static char store_path[32], live_path[ROOTS][64];
 
 static struct object {
@@ -96,9 +96,23 @@ static void residency(const char *stage)
 		CHECK(!source && !alias);
 }
 
+/* Original sealing excludes the write, final sync and any publication. */
+static void seal_source(int fd)
+{
+	if (light)
+		CHECK(!ioctl(fd, SEAL_BLOB));
+	else
+		seal(fd, "", FS_VERITY_HASH_ALG_SHA256);
+}
+
+static void report(const char *phase, struct cost cost);
+
 /* The same source file is used directly at every destination. */
 static void open_roots(int create)
 {
+	struct cost enable = { 0 }, ingest = { 0 };
+	unsigned long start, before;
+
 	top = directory(".");
 	if (create)
 		make_root(top, store_path, -1);
@@ -112,6 +126,8 @@ static void open_roots(int create)
 		}
 		targets[j] = directory(live_path[j]);
 	}
+	before = disk();
+	start = now();
 	for (int i = 0; i < count; i++) {
 		char name[32];
 
@@ -123,11 +139,21 @@ static void open_roots(int create)
 			CHECK(!close(w));
 		}
 		originals[i] = reader(store, name);
-		if (create)
-			seal(originals[i], "", FS_VERITY_HASH_ALG_SHA256);
+		if (create) {
+			unsigned long t = now();
+
+			seal_source(originals[i]);
+			enable.ns += now() - t;
+		}
 	}
-	if (create)
+	if (create) {
 		CHECK(!syncfs(store));
+		ingest.ns = now() - start;
+		ingest.io = disk() - before;
+		/* No per-file device probes in the timed ingest loop. */
+		printf("ENABLE %zu %lu\n", bytes, enable.ns);
+		report("ingest", ingest);
+	}
 }
 
 /* Remount only when the last reference into every tested root is gone. */
@@ -179,7 +205,7 @@ static int publish(int j, int i, const char *name)
 	if (rescan)
 		fd = independent(dir, src);
 	else
-		fd = ioctl(dir, FICLONE_VERITY, &src);
+		fd = ioctl(dir, light ? FICLONE_SEALED : FICLONE_VERITY, &src);
 	CHECK(fd >= 0);
 	if (bind_live) {
 		CHECK(!ioctl(fd, BIND_CACHE, &src));
@@ -228,7 +254,9 @@ static void wave(struct cost *cost, int j, int first, int end, char prefix)
 		struct object *o = &files[i];
 
 		check_identity(originals[o->blob], o->fd, links);
-		if (!ordinary)
+		if (light)
+			same_id(originals[o->blob], o->fd);
+		else if (!ordinary)
 			same_digest(originals[o->blob], o->fd);
 	}
 }
@@ -282,7 +310,9 @@ static void history(struct cost *cost)
 		struct object *o = &files[i];
 
 		check_identity(originals[o->blob], o->fd, links && i < live);
-		if (!ordinary)
+		if (light)
+			same_id(originals[o->blob], o->fd);
+		else if (!ordinary)
 			same_digest(originals[o->blob], o->fd);
 	}
 }
@@ -300,6 +330,50 @@ static void control(const char *path, const char *value)
 static void report(const char *phase, struct cost cost)
 {
 	printf("ROW %zu %s %lu %lu\n", bytes, phase, cost.ns, cost.io);
+}
+
+/* Start with separate durable, unsealed files and empty data mappings. */
+static void cold_seal(void)
+{
+	struct cost cost = { 0 };
+	unsigned long before, t;
+	int pages = 0;
+
+	store = directory(store_path);
+	for (int i = 0; i < count; i++) {
+		char name[32];
+		int fd;
+
+		snprintf(name, sizeof(name), "cold%d", i);
+		fd = openat(store, name, O_WRONLY | O_CREAT | O_EXCL, 0600);
+		CHECK(fd >= 0 && write(fd, expected(i), bytes) == (ssize_t)bytes);
+		CHECK(!close(fd));
+	}
+	CHECK(!syncfs(store) && !close(store));
+	remount();
+	store = directory(store_path);
+	for (int i = 0; i < count; i++) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "cold%d", i);
+		originals[i] = reader(store, name);
+		CHECK(!resident(originals[i]));
+	}
+	before = disk();
+	t = now();
+	for (int i = 0; i < count; i++)
+		seal_source(originals[i]);
+	cost.ns = now() - t;
+	cost.io = disk() - before;
+	report("cold_enable", cost);
+	for (int i = 0; i < count; i++) {
+		pages += resident(originals[i]);
+		CHECK(!close(originals[i]));
+	}
+	CHECK(!light || !pages);
+	printf("SEALED %zu %d\n", bytes, pages);
+	CHECK(!close(store));
+	remount();
 }
 
 /* Publish warm, read the full history cold, then publish again from cold blobs. */
@@ -362,6 +436,7 @@ static void trial(int kib)
 	report("late", s.late);
 	report("late_read", s.late_read);
 	drop_roots();
+	cold_seal();
 }
 
 /* Rotate the layout sizes identically within each fresh VM. */
@@ -378,9 +453,10 @@ int main(int argc, char **argv)
 	ordinary = !strcmp(argv[1], "plain");
 	links = !strcmp(argv[1], "links") || !strcmp(argv[1], "ideal");
 	rescan = !strcmp(argv[1], "rescan");
-	bind_live = rescan || !strcmp(argv[1], "bound");
+	light = !strcmp(argv[1], "light") || !strcmp(argv[1], "idcopy");
+	bind_live = rescan || !strcmp(argv[1], "bound") || !strcmp(argv[1], "light");
 	bind_snap = bind_live || !strcmp(argv[1], "ideal");
-	CHECK(ordinary || links || bind_live || !strcmp(argv[1], "copy"));
+	CHECK(ordinary || links || light || bind_live || !strcmp(argv[1], "copy"));
 	CHECK(!mount("cgroup2", "/cg", "cgroup2", 0, NULL));
 	CHECK(!mkdir("/cg/bench", 0700));
 	control("/cg/cgroup.subtree_control", "+memory");

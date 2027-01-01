@@ -21,6 +21,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#define GET_BLOB_ID _IOR(BTRFS_IOCTL_MAGIC, 246, unsigned char[16])
+#define SEAL_BLOB _IO(BTRFS_IOCTL_MAGIC, 247)
+#define FICLONE_SEALED _IOW(BTRFS_IOCTL_MAGIC, 248, int)
 #define FICLONE_VERITY _IOW(BTRFS_IOCTL_MAGIC, 249, int)
 #define BIND_CACHE _IOW(BTRFS_IOCTL_MAGIC, 250, int)
 #define KIB 1024UL
@@ -87,8 +90,17 @@ static void seal(int fd, const char *salt, int alg)
 	CHECK(!ioctl(fd, FS_IOC_ENABLE_VERITY, &a));
 }
 
+/* Re-read the kernel ID on each alias, including after unmount. */
+static inline void same_id(int a, int b)
+{
+	unsigned char x[16], y[16];
+
+	CHECK(!ioctl(a, GET_BLOB_ID, x) && !ioctl(b, GET_BLOB_ID, y));
+	CHECK(!memcmp(x, y, sizeof(x)));
+}
+
 /* Compare kernel measurements with explicit algorithm and digest length. */
-static void same_digest(int a, int b)
+static inline void same_digest(int a, int b)
 {
 	struct measurement {
 		struct fsverity_digest d;

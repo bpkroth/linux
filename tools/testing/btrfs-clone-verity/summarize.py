@@ -6,10 +6,10 @@ import csv
 from pathlib import Path
 from statistics import median
 
-MODES = ("links", "plain", "rescan", "copy", "bound", "ideal")
+MODES = ("bound", "light", "copy", "idcopy", "links", "ideal")
 ROUNDS = range(4)
 SIZES = (1, 2, 3, 4, 6, 16, 64, 8192)
-STAGES = ("publish", "first", "snapshots", "open", "cold", "warm", "late", "late_read")
+STAGES = ("ingest", "cold_enable", "publish", "first", "snapshots", "open", "cold", "warm", "late", "late_read")
 PROBES = ("initial", "reopen", "cold", "before_late", "published")
 TOTALS = {
     "live": ("publish", "first"),
@@ -42,27 +42,29 @@ def parse(path, mode):
         ):
             require(bad not in line, (path, line))
         split = line.split()
-        if not split or split[0] not in ("ROW", "PAGES", "WINDOW"):
+        if not split or split[0] not in ("ROW", "PAGES", "WINDOW", "ENABLE", "SEALED"):
             continue
         tag, raw, *rest = split
         size, rem = divmod(int(raw), 1024)
         require(not rem and size in SIZES, (path, line))
-        key = size, tag, rest.pop(0) if tag != "WINDOW" else "late"
+        key = size, tag, rest.pop(0) if tag in ("ROW", "PAGES") else "total"
         require(key not in fields, (path, key))
         fields[key] = tuple(map(int, rest))
     for size in SIZES:
         phases = STAGES + (("limit", "repeat") if size == 8192 else ())
         data = {p: fields.pop((size, "ROW", p)) for p in phases}
         probes = {p: fields.pop((size, "PAGES", p)) for p in PROBES}
-        (window,) = fields.pop((size, "WINDOW", "late"))
+        (window,) = fields.pop((size, "WINDOW", "total"))
+        (enable,) = fields.pop((size, "ENABLE", "total"))
+        (sealed,) = fields.pop((size, "SEALED", "total"))
         require(window >= data["late"][1], (path, size, "late window"))
         for p in ("reopen", "before_late"):
             require(probes[p][:2] == (0, 0), (path, size, p))
-        if mode in ("bound", "copy"):
+        if mode in ("bound", "copy", "light", "idcopy"):
             require(probes["published"][:2] == (0, 0), (path, size, "populated"))
         for name, parts in TOTALS.items():
             data[name] = tuple(sum(data[p][i] for p in parts) for i in (0, 1))
-        row = {}
+        row = {"enable_ms": enable / 1e6, "cold_enable_pages": sealed}
         for p, (ns, io) in data.items():
             row[f"{p}_ms"] = ns / 1e6
             row[f"{p}_mib"] = io / MIB
