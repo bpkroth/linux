@@ -2719,11 +2719,11 @@ error:
 	return error;
 }
 
-static int filemap_readahead(struct kiocb *iocb, struct file *file,
+static int filemap_readahead(struct kiocb *iocb, struct file_ra_state *ra,
 		struct address_space *mapping, struct folio *folio,
 		pgoff_t last_index)
 {
-	DEFINE_READAHEAD(ractl, file, &file->f_ra, mapping, folio->index);
+	DEFINE_READAHEAD(ractl, iocb->ki_filp, ra, mapping, folio->index);
 
 	if (iocb->ki_flags & IOCB_NOIO)
 		return -EAGAIN;
@@ -2735,7 +2735,7 @@ static int filemap_readahead(struct kiocb *iocb, struct file *file,
 
 static int filemap_get_pages(struct kiocb *iocb, size_t count,
 		struct folio_batch *fbatch, bool need_uptodate,
-		struct address_space *mapping)
+		struct address_space *mapping, struct file_ra_state *ra)
 {
 	struct file *filp = iocb->ki_filp;
 	pgoff_t index = iocb->ki_pos >> PAGE_SHIFT;
@@ -2753,7 +2753,7 @@ retry:
 
 	filemap_get_read_batch(mapping, index, last_index - 1, fbatch);
 	if (!folio_batch_count(fbatch)) {
-		DEFINE_READAHEAD(ractl, filp, &filp->f_ra, mapping, index);
+		DEFINE_READAHEAD(ractl, filp, ra, mapping, index);
 
 		if (iocb->ki_flags & IOCB_NOIO)
 			return -EAGAIN;
@@ -2775,7 +2775,7 @@ retry:
 
 	folio = fbatch->folios[folio_batch_count(fbatch) - 1];
 	if (folio_test_readahead(folio)) {
-		err = filemap_readahead(iocb, filp, mapping, folio, last_index);
+		err = filemap_readahead(iocb, ra, mapping, folio, last_index);
 		if (err)
 			goto err;
 	}
@@ -2838,13 +2838,27 @@ ssize_t filemap_read_mapping(struct kiocb *iocb, struct iov_iter *iter,
 		ssize_t already_read, struct address_space *mapping)
 {
 	struct file *filp = iocb->ki_filp;
-	struct file_ra_state *ra = &filp->f_ra;
+	struct file_ra_state local_ra, *ra = &filp->f_ra;
 	struct inode *inode = mapping->host;
 	struct folio_batch fbatch;
 	int i, error = 0;
 	bool writably_mapped;
 	loff_t isize, end_offset;
-	loff_t last_pos = ra->prev_pos;
+	loff_t last_pos;
+
+	/*
+	 * Don't let reads of another mapping overwrite the normal file
+	 * predictor, including when dup() readers race with initial binding.
+	 * Retain the opener's readahead limit but learn only within a call.
+	 */
+	if (mapping != filp->f_mapping) {
+		local_ra = (struct file_ra_state) {
+			.ra_pages = READ_ONCE(filp->f_ra.ra_pages),
+			.prev_pos = -1,
+		};
+		ra = &local_ra;
+	}
+	last_pos = ra->prev_pos;
 
 	if (unlikely(iocb->ki_pos < 0))
 		return -EINVAL;
@@ -2870,7 +2884,7 @@ ssize_t filemap_read_mapping(struct kiocb *iocb, struct iov_iter *iter,
 		if (unlikely(iocb->ki_pos >= i_size_read(inode)))
 			break;
 
-		error = filemap_get_pages(iocb, iter->count, &fbatch, false, mapping);
+		error = filemap_get_pages(iocb, iter->count, &fbatch, false, mapping, ra);
 		if (error < 0)
 			break;
 
@@ -3173,7 +3187,7 @@ ssize_t filemap_splice_read(struct file *in, loff_t *ppos,
 			break;
 
 		iocb.ki_pos = *ppos;
-		error = filemap_get_pages(&iocb, len, &fbatch, true, in->f_mapping);
+		error = filemap_get_pages(&iocb, len, &fbatch, true, in->f_mapping, &in->f_ra);
 		if (error < 0)
 			break;
 
