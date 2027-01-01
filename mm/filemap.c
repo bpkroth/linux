@@ -3136,30 +3136,15 @@ ssize_t splice_folio_into_pipe(struct pipe_inode_info *pipe,
 	return spliced;
 }
 
-/**
- * filemap_splice_read -  Splice data from a file's pagecache into a pipe
- * @in: The file to read from
- * @ppos: Pointer to the file position to read from
- * @pipe: The pipe to splice into
- * @len: The amount to splice
- * @flags: The SPLICE_F_* flags
- *
- * This function gets folios from a file's pagecache and splices them into the
- * pipe.  Readahead will be called as necessary to fill more folios.  This may
- * be used for blockdevs also.
- *
- * Return: On success, the number of bytes read will be returned and *@ppos
- * will be updated if appropriate; 0 will be returned if there is no more data
- * to be read; -EAGAIN will be returned if the pipe had no space, and some
- * other negative error code will be returned on error; -EFAULT will be returned
- * if acquiring a folio reference fails and no data has been spliced.
- * A short read may occur if the pipe has insufficient space, we reach the
- * end of the data, hit a hole or hit a folio refcount limit.
+/*
+ * As for filemap_read_mapping(), the caller pins an equivalent immutable
+ * mapping. The pipe holds its own folio references after this call.
  */
-ssize_t filemap_splice_read(struct file *in, loff_t *ppos,
-			    struct pipe_inode_info *pipe,
-			    size_t len, unsigned int flags)
+ssize_t filemap_splice_read_mapping(struct file *in, loff_t *ppos,
+				    struct pipe_inode_info *pipe, size_t len,
+				    unsigned int flags, struct address_space *mapping)
 {
+	struct file_ra_state local_ra, *ra = &in->f_ra;
 	struct folio_batch fbatch;
 	struct kiocb iocb;
 	size_t total_spliced = 0, used, npages;
@@ -3167,9 +3152,17 @@ ssize_t filemap_splice_read(struct file *in, loff_t *ppos,
 	bool writably_mapped;
 	int i, error = 0;
 
-	if (unlikely(*ppos >= in->f_mapping->host->i_sb->s_maxbytes))
+	if (unlikely(*ppos >= mapping->host->i_sb->s_maxbytes))
 		return 0;
 
+	/* Keep readahead for the other inode separate from the opener. */
+	if (mapping != in->f_mapping) {
+		local_ra = (struct file_ra_state) {
+			.ra_pages = READ_ONCE(in->f_ra.ra_pages),
+			.prev_pos = -1,
+		};
+		ra = &local_ra;
+	}
 	init_sync_kiocb(&iocb, in);
 	iocb.ki_pos = *ppos;
 
@@ -3183,11 +3176,11 @@ ssize_t filemap_splice_read(struct file *in, loff_t *ppos,
 	do {
 		cond_resched();
 
-		if (*ppos >= i_size_read(in->f_mapping->host))
+		if (*ppos >= i_size_read(mapping->host))
 			break;
 
 		iocb.ki_pos = *ppos;
-		error = filemap_get_pages(&iocb, len, &fbatch, true, in->f_mapping, &in->f_ra);
+		error = filemap_get_pages(&iocb, len, &fbatch, true, mapping, ra);
 		if (error < 0)
 			break;
 
@@ -3199,7 +3192,7 @@ ssize_t filemap_splice_read(struct file *in, loff_t *ppos,
 		 * part of the page is not copied back to userspace (unless
 		 * another truncate extends the file - this is desired though).
 		 */
-		isize = i_size_read(in->f_mapping->host);
+		isize = i_size_read(mapping->host);
 		if (unlikely(*ppos >= isize))
 			break;
 		end_offset = min_t(loff_t, isize, *ppos + len);
@@ -3208,7 +3201,7 @@ ssize_t filemap_splice_read(struct file *in, loff_t *ppos,
 		 * Once we start copying data, we don't want to be touching any
 		 * cachelines that might be contended:
 		 */
-		writably_mapped = mapping_writably_mapped(in->f_mapping);
+		writably_mapped = mapping_writably_mapped(mapping);
 
 		for (i = 0; i < folio_batch_count(&fbatch); i++) {
 			struct folio *folio = fbatch.folios[i];
@@ -3235,8 +3228,8 @@ ssize_t filemap_splice_read(struct file *in, loff_t *ppos,
 			len -= n;
 			total_spliced += n;
 			*ppos += n;
-			/* readahead hint, racy updates are benign */
-			data_race(in->f_ra.prev_pos = *ppos);
+			/* Concurrent hints on the native mapping may overwrite each other. */
+			data_race(ra->prev_pos = *ppos);
 			if (pipe_is_full(pipe) || *ppos < folio_next_pos(folio))
 				goto out;
 		}
@@ -3249,6 +3242,34 @@ out:
 	file_accessed(in);
 
 	return total_spliced ? total_spliced : error;
+}
+EXPORT_SYMBOL_GPL(filemap_splice_read_mapping);
+
+/**
+ * filemap_splice_read -  Splice data from a file's pagecache into a pipe
+ * @in: The file to read from
+ * @ppos: Pointer to the file position to read from
+ * @pipe: The pipe to splice into
+ * @len: The amount to splice
+ * @flags: The SPLICE_F_* flags
+ *
+ * This function gets folios from a file's pagecache and splices them into the
+ * pipe.  Readahead will be called as necessary to fill more folios.  This may
+ * be used for blockdevs also.
+ *
+ * Return: On success, the number of bytes read will be returned and *@ppos
+ * will be updated if appropriate; 0 will be returned if there is no more data
+ * to be read; -EAGAIN will be returned if the pipe had no space, and some
+ * other negative error code will be returned on error; -EFAULT will be returned
+ * if acquiring a folio reference fails and no data has been spliced.
+ * A short read may occur if the pipe has insufficient space, we reach the
+ * end of the data, hit a hole or hit a folio refcount limit.
+ */
+ssize_t filemap_splice_read(struct file *in, loff_t *ppos,
+			    struct pipe_inode_info *pipe,
+			    size_t len, unsigned int flags)
+{
+	return filemap_splice_read_mapping(in, ppos, pipe, len, flags, in->f_mapping);
 }
 EXPORT_SYMBOL(filemap_splice_read);
 
