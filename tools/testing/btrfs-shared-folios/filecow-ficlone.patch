@@ -1,0 +1,59 @@
+Subject: [LAB] btrfs: try filecow sharing after a whole-file reflink
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Target GenseeAI/os4agent e8fd10912e41ec645c383b9d5be11686859168d7,
+linux-pagecache-cow only. See README.md for the pinned input checks.
+Use the existing filecow layers for a new file in the same subvolume
+when btrfs.filecow_ficlone=1. This tests unchanged data in a VM.
+It does not add the separate sector verification of the copy prototype.
+
+Codex assisted with the adapter and the experiment.
+---
+diff --git a/fs/btrfs/reflink.c b/fs/btrfs/reflink.c
+index 389d173e3cfe8d48c313c605fa2d26655526bafd..1de92f04d19db19f4f0159f98185e2561d77197a 100644
+--- a/fs/btrfs/reflink.c
++++ b/fs/btrfs/reflink.c
+@@ -3,0 +4 @@
++#include <linux/filecow.h>
+@@ -4,0 +6 @@
++#include <linux/moduleparam.h>
+@@ -18,0 +21,5 @@
++
++/* Disposable VM experiment on the pinned filecow kernel only. */
++static bool filecow_ficlone;
++module_param(filecow_ficlone, bool, 0444);
++MODULE_PARM_DESC(filecow_ficlone, "Try sharing clean pages after a whole-file reflink");
+@@ -710,0 +718,6 @@
++	const bool share = filecow_ficlone && src != inode && !off && !destoff &&
++			   !i_size_read(inode) && olen == i_size_read(src) &&
++			   BTRFS_I(src)->root == BTRFS_I(inode)->root &&
++			   bs == PAGE_SIZE && IS_ALIGNED(olen, PAGE_SIZE) &&
++			   !IS_VERITY(src) && !IS_VERITY(inode) &&
++			   !IS_ENCRYPTED(src) && !IS_ENCRYPTED(inode);
+@@ -776,0 +790,9 @@
++	/* Both inodes and mmap locks are still held on this 7.0.1 base. */
++	if (share && i_size_read(inode) == olen && !mapping_mapped(src->i_mapping) &&
++	    !mapping_mapped(inode->i_mapping) && !inode->i_mapping->nrpages &&
++	    !filemap_check_wb_err(src->i_mapping, 0)) {
++		int err = address_space_fork(inode->i_mapping, src->i_mapping);
++
++		if (err)
++			btrfs_warn_rl(fs_info, "skipped filecow clone (%d)", err);
++	}
+diff --git a/fs/btrfs/filecow.c b/fs/btrfs/filecow.c
+index 27f878634cede12904335198205f7fd1c83466ac..b26b0f55b4016372765c940f531632033ec79cb8 100644
+--- a/fs/btrfs/filecow.c
++++ b/fs/btrfs/filecow.c
+@@ -134 +134 @@
+-	if (!src_root || !snap_root || src_root == snap_root)
++	if (!src_root || !snap_root)
+@@ -139 +139,2 @@
+-	if (src_ino != snap_ino)
++	/* Same-root calls are whole-file clones under both inode locks. */
++	if (src_root != snap_root && src_ino != snap_ino)
+@@ -230,3 +231 @@
+-	if (src_root == snap_root)
+-		return false;
+-	if (btrfs_ino(src_inode) != btrfs_ino(snap_inode))
++	if (src_root != snap_root && btrfs_ino(src_inode) != btrfs_ino(snap_inode))
