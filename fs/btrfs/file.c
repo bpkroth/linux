@@ -20,6 +20,7 @@
 #include <linux/fsverity.h>
 #include <linux/file.h>
 #include <linux/moduleparam.h>
+#include <linux/mount.h>
 #include "ctree.h"
 #include "direct-io.h"
 #include "disk-io.h"
@@ -3877,6 +3878,84 @@ static bool verity_cache;
 module_param(verity_cache, bool, 0444);
 MODULE_PARM_DESC(verity_cache, "Allow explicit immutable read-cache binding in a test VM");
 
+/* Cross-root sharing is only for a private, single-domain guest. */
+static bool verity_cross_root;
+module_param(verity_cross_root, bool, 0444);
+MODULE_PARM_DESC(verity_cross_root, "Allow verity lab operations across subvolumes");
+
+#ifdef CONFIG_FS_VERITY
+/*
+ * Keep the internal writable file private. Reopen an accounted read-only
+ * file before dropping the writer, and return only the sealed result.
+ */
+static struct file *clone_verity_tmpfile(struct file *dir, struct file *src)
+{
+	struct inode *inode = file_inode(src);
+	struct file *writer, *reader;
+	loff_t len;
+	int ret;
+
+	if (!S_ISDIR(file_inode(dir)->i_mode))
+		return ERR_PTR(-ENOTDIR);
+	if (src->f_op != &btrfs_file_operations || !(src->f_mode & FMODE_READ) ||
+	    (src->f_flags & O_DIRECT))
+		return ERR_PTR(-EINVAL);
+	if (src->f_path.mnt != dir->f_path.mnt ||
+	    (!verity_cross_root && BTRFS_I(inode)->root != BTRFS_I(file_inode(dir))->root))
+		return ERR_PTR(-EXDEV);
+	if (!fsverity_get_info(inode))
+		return ERR_PTR(-ENODATA);
+
+	ret = mnt_want_write_file(dir);
+	if (ret)
+		return ERR_PTR(ret);
+	writer = kernel_tmpfile_open(file_mnt_idmap(dir), &dir->f_path, S_IFREG | 0600,
+				     O_WRONLY | O_LARGEFILE, current_cred());
+	mnt_drop_write_file(dir);
+	if (IS_ERR(writer))
+		return writer;
+
+	len = vfs_clone_file_range(src, 0, writer, 0, 0, 0);
+	if (len != i_size_read(inode)) {
+		fput(writer);
+		return ERR_PTR(len < 0 ? len : -EIO);
+	}
+	reader = dentry_open(&writer->f_path, O_RDONLY | O_LARGEFILE, current_cred());
+	__fput_sync(writer);
+	if (IS_ERR(reader))
+		return reader;
+
+	ret = file_permission(reader, MAY_WRITE);
+	if (!ret) {
+		ret = mnt_want_write_file(reader);
+		if (!ret) {
+			ret = fsverity_clone_metadata(inode, reader);
+			mnt_drop_write_file(reader);
+		}
+	}
+	if (ret) {
+		fput(reader);
+		return ERR_PTR(ret);
+	}
+	return reader;
+}
+
+/* The caller publishes the returned temporary file with linkat(AT_EMPTY_PATH). */
+int btrfs_clone_verity(struct file *dir, int fd)
+{
+	if (!verity_cache)
+		return -ENOTTY;
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
+	CLASS(fd, f)(fd);
+
+	if (fd_empty(f))
+		return -EBADF;
+	return FD_ADD(O_CLOEXEC, clone_verity_tmpfile(dir, fd_file(f)));
+}
+#endif
+
 /* Wait out any in-progress enable. A completed verity seal is permanent. */
 static int read_file_identity(struct inode *inode, u8 *digest, u8 *alg)
 {
@@ -3921,7 +4000,7 @@ int btrfs_bind_verity_cache(struct file *file, int fd)
 	    (file->f_flags | donor->f_flags) & O_DIRECT)
 		return -EINVAL;
 	if (file->f_path.mnt != donor->f_path.mnt ||
-	    bi->root != BTRFS_I(source)->root ||
+	    (!verity_cross_root && bi->root != BTRFS_I(source)->root) ||
 	    !uid_eq(inode->i_uid, source->i_uid))
 		return -EXDEV;
 	ret = rw_verify_area(READ, donor, &pos, i_size_read(source));

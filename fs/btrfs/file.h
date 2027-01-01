@@ -36,6 +36,9 @@ int btrfs_mark_extent_written(struct btrfs_trans_handle *trans,
 			      struct btrfs_inode *inode, u64 start, u64 end);
 ssize_t btrfs_do_write_iter(struct kiocb *iocb, struct iov_iter *from,
 			    const struct btrfs_ioctl_encoded_io_args *encoded);
+#ifdef CONFIG_FS_VERITY
+int btrfs_clone_verity(struct file *dir, int fd);
+#endif
 int btrfs_bind_verity_cache(struct file *file, int fd);
 int btrfs_release_file(struct inode *inode, struct file *file);
 int btrfs_dirty_folio(struct btrfs_inode *inode, struct folio *folio, loff_t pos,
