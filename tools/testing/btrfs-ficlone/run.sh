@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Boot a single trial group from the lab directory. No host files enter the guest.
 set -eu
-variant=${1:?expected stock, off, on, checked or mismatch}
+variant=${1:?expected stock, off, on, checked, move, mismatch or mismatch-move}
 case "$variant" in
     stock)
         kernel=stock
@@ -19,6 +19,14 @@ case "$variant" in
     checked)
         kernel=patched
         param="btrfs.clone_cache_copy=1 btrfs.clone_cache_verify=1"
+        ;;
+    move)
+        kernel=patched
+        param=btrfs.clone_cache_move=1
+        ;;
+    mismatch-move)
+        kernel=fault
+        param="btrfs.clone_cache_move=1 -- mismatch"
         ;;
     mismatch)
         kernel=fault

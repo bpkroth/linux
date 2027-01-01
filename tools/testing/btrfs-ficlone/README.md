@@ -13,15 +13,41 @@ Normal buffered reads fill gaps.
 Adding `btrfs.clone_cache_verify=1` checks each private copy before cache insertion using the destination extent's stored sector checksum.
 The lookup takes up to 256 sectors from a single extent at a time and can incur metadata I/O.
 Compressed and inline data, holes, unwritten ranges and missing checksums take the ordinary read path.
-A mismatch discards the private page and emits a rate-limited warning.
-Both switches are read-only after boot and default to off.
-The benchmark formats the guest filesystem with CRC32C and uses the same patched kernel for `on` (copy only) and `checked` (copy plus validation).
+A mismatch emits a rate-limited warning and leaves the destination page absent.
+
+With `btrfs.clone_cache_move=1`, Btrfs transfers ownership of an eligible page after checking the destination sector checksum.
+This mode takes precedence over both copy switches and always requires validation.
+The benchmark uses a newly opened empty destination and issues the following calls, checking each result.
+
+```c
+posix_fadvise(src, 0, n, POSIX_FADV_NOREUSE);
+posix_fadvise(dst, 0, n, POSIX_FADV_WILLNEED);
+ioctl(dst, FICLONE, src);
+```
+
+These hints only trigger the transfer in the experimental kernel with that boot switch.
+Btrfs calls generic_fadvise as usual and also remembers each hint on its open file description.
+Both ranges must start at zero and cover the clone, with zero length denoting an unlimited range.
+A nonempty prepared clone with zero remap flags consumes the destination hint even if the source lacks NOREUSE.
+NOREUSE persists and either NORMAL or DONTNEED clears stored hints on that handle.
+Separate opens are independent, while dup shares the hints and concurrent clone attempts can race to consume WILLNEED.
+
+While holding the source folio lock, the experiment accepts only the ordinary Btrfs full-page private marker, with no checked or ordered state.
+The MM helper orders both page-cache tree locks by address, freezes exactly the caller, cache and private references and rechecks cleanliness.
+It tries to insert the folio into an empty destination slot before removing the old entry and changing the owner at the same index.
+The refcount stays frozen across this change, so new cache lookups cannot acquire a usable reference until the move completes.
+The memory charge and LRU position stay with the page.
+Busy pages, checksum failures and allocation failures leave the source in place.
+A later read of a transferred source page normally requires storage I/O.
+
+All switches are read-only after boot and default to off.
+The benchmark formats the guest filesystem with CRC32C and compares pristine v7.0 (`stock`) with three modes of one patched image, `on` (copy only), `checked` (verified copy) and `move` (advised verified transfer).
 
 The experiment handles distinct inodes, an initially empty destination, zero offsets, a whole-file clone up to 64 MiB, and a filesystem sector size equal to the page size.
 A whole-file range clone can reach the same code.
 An incomplete final page takes the usual read path.
 The 64 MiB limit bounds work per operation in this experiment.
-Anyone enabling this boot switch pays the copy cost on all eligible clones, including ones nobody reads.
+The two copy modes apply to all eligible clones, including ones nobody reads.
 This does not provide in-memory CoW or general snapshot caching.
 
 ## Reproduce
@@ -62,35 +88,41 @@ cp out/arch/x86/boot/bzImage patched
 ```
 
 For the separate negative control, force-include the test header only when compiling `reflink.o`.
-This changes one byte in the private copy of page 1 before comparison.
+This changes one byte in a temporary copy of the second expected checksum in both verified modes.
+The test never alters the source bytes or on-disk metadata.
 Keep the resulting kernel separate from the timed images.
 
 ```bash
 set -eu
-make -C linux ARCH=x86_64 O="$PWD/out" -j12 CFLAGS_reflink.o="-include $PWD/inject.h" bzImage
+make -C linux ARCH=x86_64 O="$PWD/out" -j12 CFLAGS_reflink.o="-I$PWD/linux/fs/btrfs -include $PWD/inject.h" bzImage
 cp out/arch/x86/boot/bzImage fault
 ```
 
 In the KVM environment, run from the same directory.
 The mismatch guest requires the middle page of a three-page file to stay uncached, exactly 4096 bytes of read I/O, and an exact match with the original data.
-The remaining guests cover all six permutations of the three timed modes.
+The two balanced blocks below give each mode two boots in each position and balance the preceding mode within each group of four boots.
 Adjust the CPU list to available cores.
 Use a fresh directory for the logs so an incomplete rerun cannot mix with the earlier data.
 
 ```bash
 set -eu
-taskset -c 3-6 bash run.sh mismatch >mismatch.log 2>&1
-tr -d '\r' <mismatch.log | grep -Fx "PASS mismatch"
+for test in mismatch-move mismatch; do
+    taskset -c 3-6 bash run.sh "$test" >"$test.log" 2>&1
+    tr -d '\r' <"$test.log" | grep -Fx "PASS mismatch"
+done
 mkdir series
 i=0
 orders=(
-    "stock on checked"
-    "on checked stock"
-    "checked stock on"
-    "checked on stock"
-    "stock checked on"
-    "on stock checked"
+    "stock on move checked"
+    "on checked stock move"
+    "checked move on stock"
+    "move stock checked on"
+    "checked move on stock"
+    "move stock checked on"
+    "stock on move checked"
+    "on checked stock move"
 )
+
 for order in "${orders[@]}"; do
     for variant in $order; do
         i=$((i + 1))
@@ -117,37 +149,66 @@ The synced case also calls `fdatasync` before that hash.
 Cold and half-warm controls drop the whole source or its second half after sync and compute the reference digest from a separate buffer.
 The guest measures the following separately.
 
-1. Time in `ioctl(FICLONE)`, including any required source writeback.
+1. Time in `ioctl(FICLONE)`, including any required source writeback and both advice calls for transfer.
 2. First buffered `pread` of the destination.
 3. SHA-256 of the read buffer, checked against the reference.
 4. Second buffered `pread` as a stand-in for accessing the file during upload.
    No network transfer runs.
+5. A buffered read of the source to measure the penalty when the caller needs it again.
 
 The `raw.csv` columns `n`, `src_hot` and `dst_hot` give the requested bytes and residency from `mincore` before and after cloning.
-The three `*_bytes` fields are completed reads from the guest's virtio disk in bytes, including any metadata I/O.
+The `src_left` field gives source residency after the clone and before any read.
+The four `*_bytes` fields are completed reads from the guest's virtio disk in bytes, including any metadata I/O.
 They do not establish physical media reads on the host.
 The `*_ns` fields exclude cache and block-counter probes.
 The combined medians in `medians.csv` sum phases per trial first.
 The quartiles cover clone plus first read plus hash.
-For each fresh or synced repetition, `retention.csv` also reports a mix with one file of each size.
+For each fresh or synced repetition, `comparison.csv` also reports a mix with one file of each size.
 The mix sums durations within each boot and repetition before taking the median across repetitions.
-For each phase combination, the fraction retained is (stock time minus checked time) divided by (stock time minus copy-only time).
-A small denominator can amplify noise, and ratios are left unclipped.
-The report omits percentages when copying saved no time.
+For each cumulative phase, transfer savings are (baseline time minus move time) divided by baseline time.
+Both stock and verified copy serve as baselines.
+Negative percentages indicate a slowdown.
 Wall times include scheduling and host load, and SHA-256 time varied between runs.
 The counters and residency are the clearest evidence of the mechanism.
 
 Each boot also checks shared extent identity via FIEMAP, independent writes, cold readback after eviction, a partial final page, holes, destination overwrite and a mapped source.
-Checked boots also exercise a pair of files created without data checksums.
+Both verified modes also exercise a pair of files created without data checksums.
+All copy and transfer boots compare the actual physical page frame numbers for 16 pages using the guest's /proc/self/pagemap.
+Transfer boots exercise missing, short, reset, consumed and independently opened advice plus an outstanding page reference held by a splice pipe.
 The guest checks for dirty or writeback pages on the cloned destination with `cachestat` before the first timed read.
+
+## Concurrent source reads
+
+The separate race guest reads a fixed source on one thread while the other repeatedly clones it, verifies the clone, overwrites it and verifies both files.
+It requires actual transfers, measured by destination residency before its first read.
+Build the payload in a separate directory to preserve the timed initramfs.
+Run the loop in the KVM environment after timing completes.
+
+```bash
+set -eu
+mkdir race
+(
+    cd race
+    ln -s ../patched patched
+    gcc -O2 -static -Wall -Wextra -Werror -o init ../race.c -pthread
+    ../out/usr/gen_init_cpio ../initramfs.list >guest.cpio
+)
+for run in 1 2 3; do
+    (cd race && taskset -c 3-6 bash ../run.sh move) >"race-$run.log" 2>&1
+    tr -d '\r' <"race-$run.log" | grep -Fx "PASS race"
+done
+```
 
 ## Limitations
 
-Checked mode compares RAM with the stored checksum and retains the application-level SHA-256 check.
-Neither warmed mode forces a storage read to detect a failing device or corrupted on-disk data.
+Both verified modes compare RAM with the stored checksum and retain the application-level SHA-256 check.
+No warmed mode forces a storage read to detect a failing device or corrupted on-disk data.
 This matters for applications that rely on the first read to expose storage errors.
-The patch still holds inode locks while copying and duplicates resident memory.
-The timing results apply to this synthetic, single-process Linux guest with Btrfs assertions enabled.
+The patch holds inode locks while populating the destination cache.
+Copying duplicates resident memory, while moving makes the original cold for every reader of that inode.
+The transfer experiment retains the original memory charge and has only been tested on x86-64 without memory cgroups.
+The timing results apply to a synthetic, single-threaded workload on a Linux guest with Btrfs assertions enabled.
 They exclude materialization, remote storage, the application, and production concurrency.
 Before considering deployment, exercise writeback failures, reclaim and memory cgroups, concurrent writers, writable mappings, direct I/O, truncation, filesystem stress and checksum failures with lock debugging and xfstests.
-A per-operation opt-in would let immediate readers request the work without slowing every clone.
+Using existing advice flags is a lab convention.
+An explicit per-operation API would avoid implicit interactions between file handles and callers.

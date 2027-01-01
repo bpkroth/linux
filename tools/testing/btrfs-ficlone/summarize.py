@@ -22,8 +22,11 @@ COLUMNS = [
     "read_ns",
     "hash_ns",
     "again_ns",
+    "src_left",
+    "revisit_bytes",
+    "revisit_ns",
 ]
-STAGES = ("clone", "read", "hash", "again")
+STAGES = ("clone", "read", "hash", "again", "revisit")
 GROUP_SIZE = 50
 
 
@@ -63,23 +66,25 @@ def summary(group: list[dict]) -> list[float]:
     q1, mid, q3 = quantiles(total, n=4, method="inclusive")
     phases = [median(r[f"{s}_ns"] for r in group) / 1e6 for s in STAGES]
     return [
-        round(v, 4) for v in phases + [median(times(2)), mid, q1, q3, median(times(4))]
+        round(v, 4)
+        for v in phases
+        + [median(times(2)), mid, q1, q3, median(times(4)), median(times(5))]
     ]
 
 
-def write_retention(rows: list[dict]) -> None:
+def write_comparison(rows: list[dict]) -> None:
     """Compare equal case mixes, including all four sizes once per repetition."""
-    modes = ("stock", "on", "checked")
+    modes = ("stock", "on", "checked", "move")
     samples = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
     for row in rows:
         if row["state"] not in {"fresh", "synced"} or row["variant"] not in modes:
             continue
-        for stages in (2, 3):
+        for stages in range(1, len(STAGES) + 1):
             ns = sum(row[f"{stage}_ns"] for stage in STAGES[:stages])
             for size in (str(row["n"]), "mix"):
                 case = row["state"], size, "+".join(STAGES[:stages])
                 samples[case][row["variant"]][row["boot"], row["rep"]] += ns
-    with open("retention.csv", "w", newline="") as output:
+    with open("comparison.csv", "w", newline="") as output:
         table = csv.writer(output)
         table.writerow(
             [
@@ -89,18 +94,24 @@ def write_retention(rows: list[dict]) -> None:
                 "stock_ms",
                 "on_ms",
                 "checked_ms",
-                "checked_saving_pct",
-                "retained_pct",
+                "move_ms",
+                "move_saving_vs_checked_pct",
+                "move_saving_vs_stock_pct",
             ]
         )
         for case, by_mode in sorted(samples.items()):
             if not all(mode in by_mode for mode in modes):
                 continue
             times = [median(by_mode[mode].values()) / 1e6 for mode in modes]
-            stock, copy, checked = times
-            saved = stock - checked
-            retained = round(100 * saved / (stock - copy), 2) if stock > copy else ""
-            table.writerow([*case, *times, round(100 * saved / stock, 2), retained])
+            stock, _, checked, move = times
+            table.writerow(
+                [
+                    *case,
+                    *times,
+                    round(100 * (checked - move) / checked, 2),
+                    round(100 * (stock - move) / stock, 2),
+                ]
+            )
 
 
 def main() -> None:
@@ -116,9 +127,13 @@ def main() -> None:
         state, n, variant = row["state"], row["n"], row["variant"]
         groups[state, n, variant].append(row)
         hot = {"fresh": n, "synced": n, "half": n // 2, "cold": 0}[state]
-        seed = hot if variant in {"on", "checked"} else 0
+        seed = hot if variant in {"on", "checked", "move"} else 0
+        left = 0 if variant == "move" else hot
         observations = tuple(row[k] for k in COLUMNS[5:10])
-        if observations != (hot, seed, 0, n - seed, 0):
+        if observations != (hot, seed, 0, n - seed, 0) or (
+            row["src_left"],
+            row["revisit_bytes"],
+        ) != (left, n - left):
             print("Observed a different cache or I/O result", row)
     with open("raw.csv", "w", newline="") as output:
         writer = csv.DictWriter(output, fieldnames=COLUMNS)
@@ -136,16 +151,18 @@ def main() -> None:
                 "read_ms",
                 "hash_ms",
                 "again_ms",
+                "revisit_ms",
                 "clone_read_ms",
                 "clone_read_hash_ms",
                 "p25_ms",
                 "p75_ms",
                 "clone_read_hash_again_ms",
+                "clone_read_hash_again_revisit_ms",
             ]
         )
         for key, group in sorted(groups.items()):
             table.writerow([*key, len(group), *summary(group)])
-    write_retention(rows)
+    write_comparison(rows)
     print(f"Collected {len(rows)} measured trials from {len(paths)} boots")
 
 

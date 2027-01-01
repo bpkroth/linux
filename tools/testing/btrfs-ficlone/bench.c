@@ -105,6 +105,16 @@ static uint64_t physical(int fd)
 	return r.extent.fe_physical;
 }
 
+/* Charge the two advice syscalls to the transfer variant. */
+static void clone_file(int src, int dst, size_t n)
+{
+	if (!strcmp(variant, "move")) {
+		CHECK(posix_fadvise(src, 0, n, POSIX_FADV_NOREUSE) == 0);
+		CHECK(posix_fadvise(dst, 0, n, POSIX_FADV_WILLNEED) == 0);
+	}
+	CHECK(ioctl(dst, FICLONE, src) == 0);
+}
+
 /* Copied clean pages must not start independent data writeback. */
 static void check_clean(int fd)
 {
@@ -124,7 +134,7 @@ static void check_cow(void)
 	struct stat st;
 
 	CHECK(write(src, data, n) == (ssize_t)n);
-	CHECK(ioctl(dst, FICLONE, src) == 0);
+	clone_file(src, dst, n);
 	CHECK(fstat(dst, &st) == 0 && st.st_size == (off_t)n);
 	check_clean(dst);
 	printf("COW variant=%s resident=%zu size=%zu\n", variant, resident(dst, n), n);
@@ -152,20 +162,20 @@ static void check_edges(void)
 
 	CHECK(write(src, data, PAGE_BYTES) == PAGE_BYTES);
 	CHECK(pwrite(src, data, PAGE_BYTES, 2 * PAGE_BYTES) == PAGE_BYTES);
-	CHECK(ioctl(dst, FICLONE, src) == 0);
+	clone_file(src, dst, n);
 	CHECK(pread(dst, buf, n, 0) == (ssize_t)n);
 	CHECK(!memcmp(buf, data, PAGE_BYTES) && !memcmp(buf + 2 * PAGE_BYTES, data, PAGE_BYTES));
 	for (size_t i = PAGE_BYTES; i < 2 * PAGE_BYTES; i++)
 		CHECK(buf[i] == 0);
 	CHECK(pwrite(src, data, n, 0) == (ssize_t)n);
-	CHECK(ioctl(dst, FICLONE, src) == 0);
+	clone_file(src, dst, n);
 	CHECK(!resident(dst, n));
 	CHECK(pread(dst, buf, n, 0) == (ssize_t)n && !memcmp(buf, data, n));
 	CHECK(ftruncate(dst, 0) == 0);
 	map = mmap(NULL, n, PROT_WRITE | PROT_READ, MAP_SHARED, src, 0);
 	CHECK(map != MAP_FAILED);
 	map[0] ^= 1;
-	CHECK(ioctl(dst, FICLONE, src) == 0);
+	clone_file(src, dst, n);
 	CHECK(!resident(dst, n));
 	map[0] ^= 1;
 	CHECK(pread(dst, buf, n, 0) == (ssize_t)n && buf[0] == (data[0] ^ 1));
@@ -174,7 +184,95 @@ static void check_edges(void)
 	cleanup(src, dst);
 }
 
-/* A bad private copy must leave just its own page for the normal read path. */
+/* Read actual guest page frame numbers, then drop the mapping before cloning. */
+static void frames(int fd, uint64_t *pfns, size_t pages)
+{
+	const size_t n = pages * PAGE_BYTES;
+	unsigned char *map = mmap(NULL, n, PROT_READ, MAP_SHARED, fd, 0);
+	int pm = open("/proc/self/pagemap", O_RDONLY);
+
+	CHECK(map != MAP_FAILED && pm >= 0);
+	CHECK(!memcmp(map, data, n));
+	for (size_t i = 0; i < pages; i++) {
+		off_t off = ((uintptr_t)map / PAGE_BYTES + i) * sizeof(*pfns);
+
+		CHECK(pread(pm, &pfns[i], sizeof(*pfns), off) == sizeof(*pfns));
+		CHECK(pfns[i] & (1ULL << 63));
+		pfns[i] &= (1ULL << 55) - 1;
+		CHECK(pfns[i]);
+	}
+	CHECK(close(pm) == 0 && munmap(map, n) == 0);
+}
+
+/* Transfer keeps the same physical pages. Copying keeps two distinct sets. */
+static void check_frames(void)
+{
+	uint64_t before[16], after[16];
+	const size_t pages = ARRAY_SIZE(before), n = pages * PAGE_BYTES;
+	int src = create_file("src"), dst = create_file("dst");
+	int moving = !strcmp(variant, "move");
+
+	CHECK(write(src, data, n) == (ssize_t)n && !fdatasync(src));
+	frames(src, before, pages);
+	clone_file(src, dst, n);
+	CHECK(resident(src, n) == (moving ? 0 : n));
+	CHECK(resident(dst, n) == n);
+	frames(dst, after, pages);
+	for (size_t i = 0; i < pages; i++)
+		CHECK((before[i] == after[i]) == moving);
+	printf("FRAMES same=%zu total=%zu\n", moving ? pages : 0, pages);
+	cleanup(src, dst);
+}
+
+/* Missing, partial, reset, consumed and independently opened hints must not move pages. */
+static void check_advice(void)
+{
+	const size_t n = 2 * PAGE_BYTES;
+	int src = create_file("src"), dst = create_file("dst");
+	int other = open("dst", O_RDWR);
+
+	CHECK(other >= 0 && write(src, data, n) == (ssize_t)n);
+	for (int i = 0; i < 6; i++) {
+		CHECK(ftruncate(dst, 0) == 0);
+		if (i != 1)
+			CHECK(!posix_fadvise(src, 0, n, POSIX_FADV_NOREUSE));
+		if (i == 1)
+			CHECK(!posix_fadvise(src, 0, n, POSIX_FADV_NORMAL));
+		if (i == 1 || i == 3 || i == 4)
+			CHECK(!posix_fadvise(dst, 0, i == 3 ? n - 1 : n, POSIX_FADV_WILLNEED));
+		if (i == 4)
+			CHECK(!posix_fadvise(dst, 0, n, POSIX_FADV_NORMAL));
+		if (i == 5)
+			CHECK(!posix_fadvise(other, 0, n, POSIX_FADV_WILLNEED));
+		CHECK(ioctl(dst, FICLONE, src) == 0);
+		CHECK(resident(src, n) == n && !resident(dst, n));
+		CHECK(pread(dst, buf, n, 0) == (ssize_t)n && !memcmp(buf, data, n));
+	}
+	CHECK(close(other) == 0);
+	cleanup(src, dst);
+}
+
+/* A splice pipe holds an extra reference. Its page must stay in the source. */
+static void check_busy(void)
+{
+	const size_t n = 3 * PAGE_BYTES;
+	int src = create_file("src"), dst = create_file("dst");
+	int pipefd[2];
+	loff_t off = PAGE_BYTES;
+
+	CHECK(write(src, data, n) == (ssize_t)n && !fdatasync(src));
+	CHECK(pipe(pipefd) == 0);
+	CHECK(splice(src, &off, pipefd[1], NULL, PAGE_BYTES, 0) == PAGE_BYTES);
+	clone_file(src, dst, n);
+	CHECK(resident(src, n) == PAGE_BYTES && resident(dst, n) == n - PAGE_BYTES);
+	CHECK(read(pipefd[0], buf, PAGE_BYTES) == PAGE_BYTES);
+	CHECK(!memcmp(buf, data + PAGE_BYTES, PAGE_BYTES));
+	CHECK(close(pipefd[0]) == 0 && close(pipefd[1]) == 0);
+	CHECK(pread(dst, buf, n, 0) == (ssize_t)n && !memcmp(buf, data, n));
+	cleanup(src, dst);
+}
+
+/* A bad checksum must leave just its own page for the normal read path. */
 static void check_mismatch(void)
 {
 	const size_t n = 3 * PAGE_BYTES;
@@ -183,10 +281,12 @@ static void check_mismatch(void)
 	unsigned char vec[3];
 	void *map;
 
-	CHECK(!strcmp(variant, "checked"));
+	CHECK(!strcmp(variant, "checked") || !strcmp(variant, "move"));
 	CHECK(write(src, data, n) == (ssize_t)n);
-	CHECK(ioctl(dst, FICLONE, src) == 0);
+	clone_file(src, dst, n);
 	check_clean(dst);
+	if (!strcmp(variant, "move"))
+		CHECK(resident(src, n) == PAGE_BYTES);
 	map = mmap(NULL, n, PROT_READ, MAP_PRIVATE, dst, 0);
 	CHECK(map != MAP_FAILED && mincore(map, n, vec) == 0);
 	CHECK(munmap(map, n) == 0);
@@ -208,7 +308,7 @@ static void check_nodatasum(void)
 	CHECK(ioctl(src, FS_IOC_SETFLAGS, &flags) == 0);
 	CHECK(ioctl(dst, FS_IOC_SETFLAGS, &flags) == 0);
 	CHECK(write(src, data, MIB) == MIB);
-	CHECK(ioctl(dst, FICLONE, src) == 0);
+	clone_file(src, dst, MIB);
 	CHECK(resident(dst, MIB) == 0);
 	CHECK(pread(dst, buf, MIB, 0) == MIB && !memcmp(buf, data, MIB));
 	cleanup(src, dst);
@@ -219,9 +319,9 @@ static void trial(const char *state, size_t n, int rep)
 {
 	int src = create_file("src"), dst = create_file("dst");
 	unsigned char expected[SHA256_DIGEST_LENGTH], got[SHA256_DIGEST_LENGTH];
-	uint64_t start, clone_ns, read_ns, hash_ns, again_ns;
+	uint64_t start, clone_ns, read_ns, hash_ns, again_ns, revisit_ns;
 	unsigned long long before, cloned, verified, again;
-	size_t src_hot, dst_hot;
+	size_t src_hot, dst_hot, src_left;
 
 	CHECK(write(src, data, n) == (ssize_t)n);
 	if (strcmp(state, "fresh"))
@@ -239,10 +339,11 @@ static void trial(const char *state, size_t n, int rep)
 	src_hot = resident(src, n);
 	before = read_bytes();
 	start = now();
-	CHECK(ioctl(dst, FICLONE, src) == 0);
+	clone_file(src, dst, n);
 	clone_ns = now() - start;
 	cloned = read_bytes();
 	dst_hot = resident(dst, n);
+	src_left = resident(src, n);
 	check_clean(dst);
 
 	start = now();
@@ -257,9 +358,14 @@ static void trial(const char *state, size_t n, int rep)
 	again_ns = now() - start;
 	again = read_bytes();
 	CHECK(!memcmp(buf, data, n));
-	printf("ROW,%s,%s,%zu,%d,%zu,%zu,%llu,%llu,%llu,%lu,%lu,%lu,%lu\n",
+	start = now();
+	CHECK(pread(src, buf, n, 0) == (ssize_t)n);
+	revisit_ns = now() - start;
+	CHECK(!memcmp(buf, data, n));
+	printf("ROW,%s,%s,%zu,%d,%zu,%zu,%llu,%llu,%llu,%lu,%lu,%lu,%lu,%zu,%llu,%lu\n",
 	       variant, state, n, rep, src_hot, dst_hot, cloned - before,
-	       verified - cloned, again - verified, clone_ns, read_ns, hash_ns, again_ns);
+	       verified - cloned, again - verified, clone_ns, read_ns, hash_ns, again_ns,
+	       src_left, read_bytes() - again, revisit_ns);
 	cleanup(src, dst);
 }
 
@@ -274,8 +380,15 @@ static const char *implementation(void)
 	CHECK(f);
 	flag = fgetc(f);
 	CHECK(fclose(f) == 0 && (flag == 'Y' || flag == 'N'));
-	if (flag == 'N')
-		return "off";
+	if (flag == 'N') {
+		f = fopen("/sys/module/btrfs/parameters/clone_cache_move", "r");
+		if (!f && errno == ENOENT)
+			return "off";
+		CHECK(f);
+		flag = fgetc(f);
+		CHECK(fclose(f) == 0 && (flag == 'Y' || flag == 'N'));
+		return flag == 'Y' ? "move" : "off";
+	}
 	f = fopen("/sys/module/btrfs/parameters/clone_cache_verify", "r");
 	if (!f && errno == ENOENT)
 		return "on";
@@ -313,8 +426,14 @@ int main(int argc, char **argv)
 		reboot(RB_POWER_OFF);
 		return 1;
 	}
-	if (!strcmp(variant, "checked"))
+	if (!strcmp(variant, "move")) {
+		check_advice();
+		check_busy();
+	}
+	if (!strcmp(variant, "checked") || !strcmp(variant, "move"))
 		check_nodatasum();
+	if (strcmp(variant, "stock") && strcmp(variant, "off"))
+		check_frames();
 	check_cow();
 	check_edges();
 	trial("warmup", MIB, 0);
