@@ -8,6 +8,8 @@
 #include "fsverity_private.h"
 
 #include <linux/export.h>
+#include <linux/highmem.h>
+#include <linux/pagemap.h>
 #include <linux/mount.h>
 #include <linux/sched/signal.h>
 #include <linux/uaccess.h>
@@ -202,15 +204,133 @@ out:
 	return err;
 }
 
+/* Copy only tree blocks. Normal reads verify them against the inherited root. */
+static int copy_merkle_tree(struct file *file, const struct fsverity_info *src)
+{
+	const struct merkle_tree_params *params = &src->tree_params;
+	struct inode *inode = src->inode;
+	const struct fsverity_operations *vops = inode->i_sb->s_vop;
+	unsigned long i;
+	u8 *block;
+	int err = 0;
+
+	if (!params->tree_size)
+		return 0;
+	if (params->block_size != PAGE_SIZE)
+		return -EOPNOTSUPP;
+	block = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!block)
+		return -ENOMEM;
+	for (i = 0; i < params->tree_pages; i++) {
+		struct page *page;
+
+		page = vops->read_merkle_tree_page(inode, i);
+		if (IS_ERR(page)) {
+			err = PTR_ERR(page);
+			break;
+		}
+		memcpy_from_page(block, page, 0, PAGE_SIZE);
+		put_page(page);
+		err = write_merkle_tree_block(file, block, i, params);
+		if (err)
+			break;
+		if (fatal_signal_pending(current)) {
+			err = -EINTR;
+			break;
+		}
+		cond_resched();
+	}
+	kfree(block);
+	return err;
+}
+
+/* Both paths use the same signature checks, commit and rollback protocol. */
+static int install_verity(struct file *filp, struct fsverity_descriptor *desc,
+			  size_t desc_size, const struct merkle_tree_params *params,
+			  const struct fsverity_info *src)
+{
+	struct inode *inode = file_inode(filp);
+	const struct fsverity_operations *vops = inode->i_sb->s_vop;
+	struct fsverity_info *vi;
+	int err;
+
+	lockdep_assert_held_write(&inode->i_rwsem);
+	err = vops->begin_enable_verity(filp);
+	if (err)
+		return err;
+
+	BUILD_BUG_ON(sizeof(desc->root_hash) < FS_VERITY_MAX_DIGEST_SIZE);
+	if (src)
+		err = copy_merkle_tree(filp, src);
+	else
+		err = build_merkle_tree(filp, params, desc->root_hash);
+	if (err) {
+		fsverity_err(inode, "Error %d preparing Merkle tree", err);
+		goto rollback;
+	}
+
+	/*
+	 * Create the fsverity_info.  Don't bother trying to save work by
+	 * reusing the merkle_tree_params from above.  Instead, just create the
+	 * fsverity_info from the fsverity_descriptor as if it were just loaded
+	 * from disk.  This is simpler, and it serves as an extra check that the
+	 * metadata we're writing is valid before actually enabling verity.
+	 */
+	vi = fsverity_create_info(inode, desc);
+	if (IS_ERR(vi)) {
+		err = PTR_ERR(vi);
+		goto rollback;
+	}
+
+	/* The reread descriptor must still match the open source. */
+	if (src && (vi->tree_params.hash_alg != params->hash_alg ||
+		    memcmp(vi->file_digest, src->file_digest, params->digest_size))) {
+		fsverity_free_info(vi);
+		err = -EIO;
+		goto rollback;
+	}
+
+	trace_fsverity_tree_done(inode, vi, params);
+
+	/*
+	 * Add the fsverity_info into the hash table before finishing the
+	 * initialization so that we don't have to undo the enabling when memory
+	 * allocation for the hash table fails.  This is safe because looking up
+	 * the fsverity_info always first checks the S_VERITY flag on the inode,
+	 * which will only be set at the very end of a successful call to
+	 * ->end_enable_verity().
+	 */
+	err = fsverity_set_info(vi);
+	if (err) {
+		fsverity_free_info(vi);
+		goto rollback;
+	}
+
+	/* Tell the filesystem to finish enabling verity on the file. */
+	err = vops->end_enable_verity(filp, desc, desc_size, params->tree_size);
+	if (err) {
+		fsverity_err(inode, "%ps() failed with err %d",
+			     vops->end_enable_verity, err);
+		if (!WARN_ON_ONCE(IS_VERITY(inode)))
+			fsverity_remove_info(vi);
+	} else if (WARN_ON_ONCE(!IS_VERITY(inode))) {
+		fsverity_remove_info(vi);
+		err = -EINVAL;
+	}
+	return err;
+
+rollback:
+	(void)vops->end_enable_verity(filp, NULL, 0, params->tree_size);
+	return err;
+}
+
 static int enable_verity(struct file *filp,
 			 const struct fsverity_enable_arg *arg)
 {
 	struct inode *inode = file_inode(filp);
-	const struct fsverity_operations *vops = inode->i_sb->s_vop;
 	struct merkle_tree_params params = { };
 	struct fsverity_descriptor *desc;
 	size_t desc_size = struct_size(desc, signature, arg->sig_size);
-	struct fsverity_info *vi;
 	int err;
 
 	/* Start initializing the fsverity_descriptor */
@@ -262,62 +382,10 @@ static int enable_verity(struct file *filp,
 	err = inode_lock_killable(inode);
 	if (err)
 		goto out;
-	if (IS_VERITY(inode)) {
+	if (IS_VERITY(inode))
 		err = -EEXIST;
-		goto out_unlock;
-	}
-	err = vops->begin_enable_verity(filp);
-	if (err)
-		goto out_unlock;
-
-	/* Build the Merkle tree. */
-	BUILD_BUG_ON(sizeof(desc->root_hash) < FS_VERITY_MAX_DIGEST_SIZE);
-	err = build_merkle_tree(filp, &params, desc->root_hash);
-	if (err) {
-		fsverity_err(inode, "Error %d building Merkle tree", err);
-		goto rollback;
-	}
-
-	/*
-	 * Create the fsverity_info.  Don't bother trying to save work by
-	 * reusing the merkle_tree_params from above.  Instead, just create the
-	 * fsverity_info from the fsverity_descriptor as if it were just loaded
-	 * from disk.  This is simpler, and it serves as an extra check that the
-	 * metadata we're writing is valid before actually enabling verity.
-	 */
-	vi = fsverity_create_info(inode, desc);
-	if (IS_ERR(vi)) {
-		err = PTR_ERR(vi);
-		goto rollback;
-	}
-
-	trace_fsverity_tree_done(inode, vi, &params);
-
-	/*
-	 * Add the fsverity_info into the hash table before finishing the
-	 * initialization so that we don't have to undo the enabling when memory
-	 * allocation for the hash table fails.  This is safe because looking up
-	 * the fsverity_info always first checks the S_VERITY flag on the inode,
-	 * which will only be set at the very end of a successful call to
-	 * ->end_enable_verity().
-	 */
-	err = fsverity_set_info(vi);
-	if (err) {
-		fsverity_free_info(vi);
-		goto rollback;
-	}
-
-	/* Tell the filesystem to finish enabling verity on the file. */
-	err = vops->end_enable_verity(filp, desc, desc_size, params.tree_size);
-	if (err) {
-		fsverity_err(inode, "%ps() failed with err %d",
-			     vops->end_enable_verity, err);
-		if (!WARN_ON_ONCE(IS_VERITY(inode)))
-			fsverity_remove_info(vi);
-	} else if (WARN_ON_ONCE(!IS_VERITY(inode))) {
-		fsverity_remove_info(vi);
-		err = -EINVAL;
-	}
+	else
+		err = install_verity(filp, desc, desc_size, &params, NULL);
 	inode_unlock(inode);
 	if (!err) {
 		/*
@@ -332,13 +400,58 @@ out:
 	kfree(params.hashstate);
 	kfree(desc);
 	return err;
-
-rollback:
-	(void)vops->end_enable_verity(filp, NULL, 0, params.tree_size);
-out_unlock:
-	inode_unlock(inode);
-	goto out;
 }
+
+/**
+ * fsverity_clone_metadata() - seal an unpublished whole-file clone
+ * @src: opened verity source inode
+ * @file: fresh read-only temporary file with a completed full reflink
+ *
+ * Only for filesystems guaranteeing that the destination was never exposed
+ * to userspace, has no prior mappings and contains exactly the source bytes.
+ * The caller holds mount write access and must discard the file on failure.
+ *
+ * Return: 0 or a negative errno.
+ */
+int fsverity_clone_metadata(struct inode *src, struct file *file)
+{
+	const struct fsverity_info *vi = fsverity_get_info(src);
+	struct inode *inode = file_inode(file);
+	struct fsverity_descriptor *desc;
+	size_t size;
+	int err;
+
+	if (!vi || inode->i_sb != src->i_sb || inode == src)
+		return -EINVAL;
+	err = fsverity_get_descriptor(src, &desc);
+	if (err)
+		return err;
+	size = struct_size(desc, signature, le32_to_cpu(desc->sig_size));
+	err = deny_write_access(file);
+	if (err)
+		goto out;
+	err = inode_lock_killable(inode);
+	if (err)
+		goto allow;
+	filemap_invalidate_lock(inode->i_mapping);
+	/* No pre-seal cached data may survive the transition to verity. */
+	if (inode->i_nlink || IS_VERITY(inode) || inode->i_mapping->nrpages ||
+	    mapping_mapped(inode->i_mapping) || inode->i_size != i_size_read(src))
+		err = -EBUSY;
+	else
+		err = install_verity(file, desc, size, &vi->tree_params, vi);
+	filemap_invalidate_unlock(inode->i_mapping);
+	inode_unlock(inode);
+	if (!err)
+		fsverity_report_valid_sig(inode, desc->signature,
+					  le32_to_cpu(desc->sig_size));
+allow:
+	allow_write_access(file);
+out:
+	kfree(desc);
+	return err;
+}
+EXPORT_SYMBOL_GPL(fsverity_clone_metadata);
 
 /**
  * fsverity_ioctl_enable() - enable verity on a file

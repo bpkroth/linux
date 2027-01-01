@@ -182,6 +182,7 @@ static inline struct fsverity_info *fsverity_get_info(const struct inode *inode)
 /* enable.c */
 
 int fsverity_ioctl_enable(struct file *filp, const void __user *arg);
+int fsverity_clone_metadata(struct inode *src, struct file *file);
 
 /* measure.c */
 
